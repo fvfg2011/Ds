@@ -448,7 +448,7 @@ class _TimeHook(MethodHook):
                 return
             if (int(cur.currentAccount), int(cur.getId())) in self.p.kept:
                 sb = jclass("android.text.SpannableStringBuilder")()
-                sb.append("🗑 ")
+                sb.append("")
                 res = param.getResult()
                 if res is not None:
                     sb.append(res)
