@@ -464,7 +464,8 @@ FORCED_SETTINGS = {
     "save_deleted": True,
     "save_edited": True,
     "kind_private": True,
-    "kind_group": False,
+    "kind_group": True,
+    "kind_channel": False,
     "reuse_topics": True,
     "keep_private": True,       # удалённые остаются в чате (как в AyuGram)
     "hist_always": True,        # «История» у всех сообщений
