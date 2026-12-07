@@ -1,0 +1,2553 @@
+# -*- coding: utf-8 -*-
+"""
+Deleted Saver — плагин для exteraGram.
+
+Ловит удалённые и изменённые сообщения и пересылает их в выбранную группу с темами (forum).
+Для каждого чата создаётся отдельная тема с названием чата. Если чат переименовали —
+тема переименовывается тоже.
+
+Команды (пишутся в любом чате, сообщение не отправляется):
+  .ds set      — сделать ТЕКУЩИЙ чат группой назначения (нужна группа с включёнными темами)
+  .ds status   — статус
+  .ds ignore   — вкл/выкл игнор текущего чата
+  .ds ignored  — список игнорируемых чатов
+  .ds sync     — принудительно проверить переименования
+  .ds clear    — очистить кэш сообщений
+  .ds help     — справка
+"""
+import json
+import queue
+import random
+import sqlite3
+import threading
+import time
+import traceback
+import os
+
+import re
+import shutil
+import collections
+
+from java import jclass, dynamic_proxy, jarray, jbyte, jint
+
+from base_plugin import BasePlugin, HookResult, HookStrategy, MethodHook
+from android_utils import run_on_ui_thread, log
+from ui.bulletin import BulletinHelper
+from ui.settings import Header, Switch, Text, Divider
+
+try:
+    from hook_utils import find_class
+except Exception:  # pragma: no cover
+    find_class = None
+
+__id__ = "deleted_saver"
+__name__ = "Deleted Saver"
+__description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
+__author__ = "Nick"
+__version__ = "1.6.0"
+__min_version__ = "11.9.0"
+
+CACHE_LIMIT = 50000
+EDITS_LIMIT = 20000
+MAX_DELETE_BATCH = 30
+MEDIA_MAX_MB = 50            # больше не скачиваем (видео/файлы)
+MEDIA_WAIT = 120             # сколько ждать скачивания, сек
+MEDIA_TTL = 3 * 24 * 3600    # неудалённые копии живут не дольше 3 суток
+# ── БУФЕР: чаты, медиа из которых сразу пересылается в «тему без названия» (General) ──
+# Впиши id чата (число, как в `.ds status`/логе) или часть названия/юзернейма (строка, без учёта регистра).
+# Пример: BUFFER_CHATS = [123456789, "Колюня", "@username"]
+BUFFER_CHATS = []
+BUFFER_KINDS = ("photo", "voice", "round", "video")
+BUFFER_TTL_H = 72            # копия в General, которую так и не пришлось переносить, стирается через столько часов
+MEDIA_CAP_MB = 500           # общий лимит папки с копиями
+
+
+# ───────────────────────── helpers ─────────────────────────
+
+def _log(msg):
+    try:
+        log("[DeletedSaver] " + str(msg))
+    except Exception:
+        pass
+
+
+def _jlist(lst):
+    """Java List -> list Python (ArrayList в Chaquopy не всегда итерируется)."""
+    if lst is None:
+        return []
+    try:
+        return [lst.get(i) for i in range(int(lst.size()))]
+    except Exception:
+        try:
+            return list(lst)
+        except Exception:
+            return []
+
+
+STATE = {"hooks_nc": 0, "hooks_del": 0, "seen": 0, "cached": 0, "dels": 0, "sent": 0,
+         "hooks_upd": 0, "hooks_time": 0, "hooks_push": 0, "hooks_bubble": 0, "time_methods": "", "menu": 0, "media_jobs": 0, "media_skip": "",
+         "media_ok": 0, "media_fail": 0, "media_sent": 0, "last_error": ""}
+
+
+def _fail(tb):
+    try:
+        STATE["last_error"] = tb.strip().splitlines()[-1][:300]
+    except Exception:
+        pass
+    _log(tb)
+
+
+def _class(name):
+    """java.lang.Class по имени."""
+    if find_class is not None:
+        try:
+            c = find_class(name)
+            if c is not None and hasattr(c, "getDeclaredMethods"):
+                return c
+        except Exception:
+            pass
+    return jclass("java.lang.Class").forName(name)
+
+
+def _get_field(obj, name):
+    c = obj.getClass()
+    while c is not None:
+        try:
+            f = c.getDeclaredField(name)
+            f.setAccessible(True)
+            return f.get(obj)
+        except Exception:
+            c = c.getSuperclass()
+    return None
+
+
+_TL_PKGS = [
+    "org.telegram.tgnet.TLRPC$",
+    "org.telegram.tgnet.tl.TL_forum$",
+    "org.telegram.tgnet.tl.TL_channels$",
+    "org.telegram.tgnet.tl.TL_messages$",
+]
+
+
+_TL_CACHE = {}
+_DEX_INDEX = None
+_DEX_ALL = []
+
+
+def _dex_index():
+    """Индекс всех TL_* классов из dex приложения: короткое имя -> [полные имена]."""
+    global _DEX_INDEX
+    if _DEX_INDEX is not None:
+        return _DEX_INDEX
+    idx = {}
+    try:
+        ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+        info = ctx.getApplicationInfo()
+        paths = [str(info.sourceDir)]
+        try:
+            sp = info.splitSourceDirs
+            if sp is not None:
+                for i in range(len(sp)):
+                    paths.append(str(sp[i]))
+        except Exception:
+            pass
+        DexFile = jclass("dalvik.system.DexFile")
+        for p in paths:
+            try:
+                df = DexFile(p)
+                en = df.entries()
+                while en.hasMoreElements():
+                    n = str(en.nextElement())
+                    if n.startswith("org.telegram.tgnet") or n.startswith("org.telegram.messenger"):
+                        _DEX_ALL.append(n)
+                    if "TL_" in n:
+                        short = n.split("$")[-1].split(".")[-1]
+                        idx.setdefault(short, []).append(n)
+                df.close()
+            except Exception:
+                _fail(traceback.format_exc())
+    except Exception:
+        _fail(traceback.format_exc())
+    _DEX_INDEX = idx
+    return idx
+
+
+def _tl(name):
+    c = _TL_CACHE.get(name)
+    if c is not None:
+        return c
+    for p in _TL_PKGS:
+        try:
+            c = jclass(p + name)
+            break
+        except Exception:
+            c = None
+    if c is None:
+        for full in _dex_index().get(name, []):
+            try:
+                c = jclass(full)
+                break
+            except Exception:
+                c = None
+    if c is None and name.startswith("TL_") and "_" in name[3:]:
+        # новый формат имён: TL_channels_createForumTopic -> TL_channels$createForumTopic
+        grp, meth = name[3:].split("_", 1)
+        for full in _dex_index().get(meth, []):
+            if ("TL_" + grp + "$") in full:
+                try:
+                    c = jclass(full)
+                    break
+                except Exception:
+                    c = None
+    if c is None:
+        raise RuntimeError("TL class not found: %s (индекс dex: %d классов)" % (name, len(_dex_index())))
+    _TL_CACHE[name] = c
+    return c
+
+
+def _chunks(s, n=3800):
+    out = []
+    while len(s) > n:
+        cut = s.rfind("\n", 0, n)
+        if cut < n // 2:
+            cut = n
+        out.append(s[:cut])
+        s = s[cut:].lstrip("\n")
+    out.append(s)
+    return out
+
+
+def _fmt_time(ts):
+    try:
+        return time.strftime("%d.%m.%Y %H:%M", time.localtime(int(ts)))
+    except Exception:
+        return "?"
+
+
+RequestDelegate = jclass("org.telegram.tgnet.RequestDelegate")
+
+
+class _SeekListener(dynamic_proxy(jclass("android.widget.SeekBar$OnSeekBarChangeListener"))):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onProgressChanged(self, bar, progress, from_user):
+        try:
+            self.fn()
+        except Exception:
+            _fail(traceback.format_exc())
+
+    def onStartTrackingTouch(self, bar):
+        pass
+
+    def onStopTrackingTouch(self, bar):
+        pass
+
+
+class _Delegate(dynamic_proxy(RequestDelegate)):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self, response, error):
+        try:
+            self.fn(response, error)
+        except Exception:
+            _fail(traceback.format_exc())
+
+
+class _NotifHook(MethodHook):
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            self.p._on_notification(param)
+        except Exception:
+            _fail(traceback.format_exc())
+
+
+class _DeleteHook(MethodHook):
+    """Запоминает id сообщений, которые удаляю Я сам, чтобы их не пересылать."""
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            acc = _get_field(param.thisObject, "currentAccount")
+            for a in param.args:
+                if a is not None and a.getClass().getName() == "java.util.ArrayList":
+                    now = time.time()
+                    for x in _jlist(a):
+                        self.p.self_deleted[(int(acc), int(x))] = now
+                    break
+        except Exception:
+            _fail(traceback.format_exc())
+
+
+# ───────────────────────── plugin ─────────────────────────
+
+class _UpdatesHook(MethodHook):
+    """Перед обработкой обновлений вырезает из TL_updateDeleteMessages id сообщений из личных чатов —
+    тогда Telegram не удалит их ни из базы, ни из открытого чата (как в AyuGram)."""
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            self.p._on_updates(param)
+        except Exception:
+            _fail(traceback.format_exc())
+
+
+class _PushDelHook(MethodHook):
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            self.p._on_push_delete(param)
+        except Exception:
+            _fail(traceback.format_exc())
+
+
+class _BubbleHook(MethodHook):
+    """drawBackgroundInternal(Canvas, boolean): отмечает, что сейчас рисуется фон сохранённого сообщения,
+    и после отрисовки обводит пузырь контрастной рамкой."""
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+        self.md = None
+
+    def before_hooked_method(self, param):
+        self.md = None
+        self.p.ghost_alpha = None
+        try:
+            p = self.p
+            if not p.kept or not p.get_setting("bubble_ghost", False):
+                return
+            cell = param.thisObject
+            mo = cell.getMessageObject()
+            if mo is None or (int(mo.currentAccount), int(mo.getId())) not in p.kept:
+                return
+            p.ghost_alpha = 128
+            self.md = cell.currentBackgroundDrawable
+        except Exception:
+            _fail(traceback.format_exc())
+
+    def after_hooked_method(self, param):
+        md = self.md
+        self.p.ghost_alpha = None
+        if md is None:
+            return
+        self.md = None
+        try:
+            md.setAlpha(255)
+            canvas = param.args[0]
+            path = md.makePath()
+            if path is not None:
+                halo, line = self.p._stroke_paint(float(param.thisObject.getResources().getDisplayMetrics().density))
+                canvas.drawPath(path, halo)
+                canvas.drawPath(path, line)
+        except Exception:
+            _fail(traceback.format_exc())
+
+
+class _DrawCachedHook(MethodHook):
+    """MessageDrawable.drawCached: клетка сама выставляет alpha=255 прямо перед отрисовкой,
+    поэтому прозрачность задаём здесь, внутри."""
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            a = self.p.ghost_alpha
+            if a is not None:
+                param.thisObject.setAlpha(a)
+        except Exception:
+            _fail(traceback.format_exc())
+
+
+class _MeasureHook(MethodHook):
+    """measureTime(MessageObject): после неё дописываем 🗑 в currentTimeString и расширяем ширину."""
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            if not self.p.kept:
+                return
+            mo = param.args[0]
+            if (int(mo.currentAccount), int(mo.getId())) not in self.p.kept:
+                return
+            cell = param.thisObject
+            cls = cell.getClass()
+            while cls is not None and str(cls.getSimpleName()) != "ChatMessageCell":
+                cls = cls.getSuperclass()
+            f = cls.getDeclaredField("currentTimeString")
+            f.setAccessible(True)
+            cur = f.get(cell)
+            if cur is None:
+                return
+            paint = jclass("org.telegram.ui.ActionBar.Theme").chat_timePaint
+            import math
+            sb = jclass("android.text.SpannableStringBuilder")()
+            try:
+                dr = self.p._pixel_trash(float(paint.getTextSize()))
+                sb.append("\uFFFC")
+                sb.setSpan(jclass("android.text.style.ImageSpan")(dr, 1), 0, 1, 33)
+                sb.append(" ")
+                extra = int(dr.getBounds().width()) + int(math.ceil(paint.measureText(" ")))
+            except Exception:
+                _fail(traceback.format_exc())
+                sb = jclass("android.text.SpannableStringBuilder")()
+                sb.append("🗑 ")
+                extra = int(math.ceil(paint.measureText("🗑 ")))
+            sb.append(cur)
+            f.set(cell, sb)
+            for name in ("timeTextWidth", "timeWidth"):
+                g = cls.getDeclaredField(name)
+                g.setAccessible(True)
+                g.setInt(cell, int(g.getInt(cell)) + extra)
+        except Exception:
+            _fail(traceback.format_exc())
+
+
+class _TimeHook(MethodHook):
+    """Добавляет значок 🗑 к времени у сохранённых удалённых сообщений."""
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            if not self.p.kept:
+                return
+            cur = None
+            for a in param.args:
+                if a is not None and str(a.getClass().getSimpleName()) == "MessageObject":
+                    cur = a
+                    break
+            if cur is None:
+                return
+            res = param.getResult()
+            if res is None:
+                return
+            if (int(cur.currentAccount), int(cur.getId())) in self.p.kept:
+                sb = jclass("android.text.SpannableStringBuilder")()
+                sb.append("🗑 ")
+                res = param.getResult()
+                if res is not None:
+                    sb.append(res)
+                param.setResult(sb)
+        except Exception:
+            _fail(traceback.format_exc())
+
+
+# Эти значения заставляют плагин работать одинаково у всех, настройки в приложении их не меняют.
+# Хочешь изменить — правь здесь (в файле на GitHub), обновление приедет само.
+FORCED_SETTINGS = {
+    "enabled": True,
+    "save_deleted": True,
+    "save_edited": True,
+    "kind_private": True,
+    "kind_group": True,
+    "reuse_topics": True,
+    "keep_private": True,       # удалённые остаются в чате (как в AyuGram)
+    "hist_always": True,        # «История» у всех сообщений
+    "bubble_ghost": True,       # прозрачный пузырь у удалённых
+    "save_media": True,
+    "media_photo": True,
+    "media_voice": True,
+    "media_round": True,
+    "media_video": True,
+    # НЕ заблокированы и остаются по умолчанию: keep_forward (пересылка в группу из личных чатов),
+    # save_own, kind_channel, media_file
+}
+
+
+class DeletedSaverPlugin(BasePlugin):
+
+    # ----- настройки: всё нужное включено и заблокировано, меняется только цвет мусорки -----
+    def get_setting(self, key, default=None):
+        if key in FORCED_SETTINGS:
+            return FORCED_SETTINGS[key]
+        return super().get_setting(key, default)
+
+    # ----- lifecycle -----
+    def on_plugin_load(self):
+        self.q = queue.Queue()
+        self.self_deleted = {}
+        self.buf_lock = threading.Lock()
+        self.buf_event = threading.Event()
+        self.buf_wait = None      # (acc, chan, mid, ts): ждём временную копию пересылки
+        self.buf_temp = {}        # временный id копии -> (acc, chan, mid)
+        self.buf_mo = {}          # (acc, chan, mid) -> MessageObject копии в General
+        self.lock = threading.Lock()
+        self._warn_ts = 0
+        self._alive_ts = {}
+        self._rename_ts = 0
+        self._insert_count = 0
+        self.mq = queue.Queue()
+        self.rekeyed = {}
+        self.mlog = collections.deque(maxlen=25)
+        self.ghost_alpha = None
+        self.msem = threading.Semaphore(3)
+        self.to_delete = []
+        self._sweep_ts = 0
+        self._init_consts()
+        self._init_db()
+        self.worker = threading.Thread(target=self._worker, daemon=True)
+        self.worker.start()
+        self.mworker = threading.Thread(target=self._media_worker, daemon=True)
+        self.mworker.start()
+        self.add_on_send_message_hook()
+        try:
+            self._install_hooks()
+        except Exception:
+            _fail(traceback.format_exc())
+        self._add_history_item()
+        _log("loaded")
+
+    def on_plugin_unload(self):
+        try:
+            self.q.put(None)
+            self.mq.put(None)
+        except Exception:
+            pass
+
+    def _init_consts(self):
+        NC = jclass("org.telegram.messenger.NotificationCenter")
+        MC = jclass("org.telegram.messenger.MessagesController")
+        self.ID_NEW = getattr(NC, "didReceiveNewMessages", -1)
+        self.ID_DELETED = getattr(NC, "messagesDeleted", -1)
+        self.ID_REPLACE = getattr(NC, "replaceMessagesObjects", -1)
+        self.ID_LOAD = getattr(NC, "messagesDidLoad", -1)
+        self.ID_IFACE = getattr(NC, "updateInterfaces", -1)
+        self.ID_RECV = getattr(NC, "messageReceivedByServer", -1)
+        self.NAME_MASK = int(getattr(MC, "UPDATE_MASK_CHAT_NAME", 16)) | int(getattr(MC, "UPDATE_MASK_NAME", 1))
+
+    def _init_db(self):
+        base = jclass("org.telegram.messenger.ApplicationLoader").applicationContext.getFilesDir().getAbsolutePath()
+        path = os.path.join(str(base), "deleted_saver.db")
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS msgs("
+            "acc INT, chan INT, mid INT, dialog INT, sender_id INT, sender TEXT, "
+            "text TEXT, media TEXT, date INT, edit_date INT, out INT, "
+            "PRIMARY KEY(acc, chan, mid))"
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS topics("
+            "acc INT, dialog INT, target INT, topic INT, title TEXT, "
+            "PRIMARY KEY(acc, dialog, target))"
+        )
+        # миграция: колонки для медиа
+        have = {r[1] for r in self.db.execute("PRAGMA table_info(msgs)").fetchall()}
+        for col, typ in (("kind", "TEXT"), ("media_path", "TEXT"), ("doc", "BLOB")):
+            if col not in have:
+                self.db.execute("ALTER TABLE msgs ADD COLUMN %s %s" % (col, typ))
+        self.db.commit()
+        self.media_dir = os.path.join(str(base), "deleted_saver_media")
+        os.makedirs(self.media_dir, exist_ok=True)
+        # сообщения, которые собеседник удалил, а мы оставили в чате (личные чаты, как в AyuGram)
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS kept(acc INT, mid INT, dialog INT, ts INT, PRIMARY KEY(acc, mid))")
+        self.db.commit()
+        self.kept = set((r["acc"], r["mid"]) for r in self.db.execute("SELECT acc, mid FROM kept").fetchall())
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS buf(acc INT, chan INT, mid INT, dialog INT, copy_id INT, ts INT, "
+            "PRIMARY KEY(acc, chan, mid))")
+        self.db.commit()
+        # история правок: каждая запись — «было → стало» с временем правки
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS edits(acc INT, chan INT, mid INT, dialog INT, ts INT, old TEXT, new TEXT)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS edits_idx ON edits(acc, chan, mid)")
+        self.db.commit()
+
+    def _install_hooks(self):
+        nc = _class("org.telegram.messenger.NotificationCenter")
+        n = 0
+        for m in nc.getDeclaredMethods():
+            if m.getName() == "postNotificationName":
+                pt = m.getParameterTypes()
+                if len(pt) == 2 and pt[0].getName() == "int":
+                    self.hook_method(m, _NotifHook(self))
+                    n += 1
+        STATE["hooks_nc"] = n
+        _log("NotificationCenter hooks: %d" % n)
+        try:
+            mc = _class("org.telegram.messenger.MessagesController")
+            d = 0
+            for m in mc.getDeclaredMethods():
+                if m.getName() == "deleteMessages":
+                    self.hook_method(m, _DeleteHook(self))
+                    d += 1
+            STATE["hooks_del"] = d
+            _log("deleteMessages hooks: %d" % d)
+            u = 0
+            for m in mc.getDeclaredMethods():
+                if m.getName() == "processUpdateArray":
+                    self.hook_method(m, _UpdatesHook(self))
+                    u += 1
+            STATE["hooks_upd"] = u
+            _log("processUpdateArray hooks: %d" % u)
+            bp = 0
+            for m in mc.getDeclaredMethods():
+                if m.getName() == "deleteMessagesByPush":
+                    self.hook_method(m, _PushDelHook(self))
+                    bp += 1
+            STATE["hooks_push"] = bp
+        except Exception:
+            _fail(traceback.format_exc())
+        try:
+            cell = _class("org.telegram.ui.Cells.ChatMessageCell")
+            t = 0
+            names = []
+            for m in cell.getDeclaredMethods():
+                nm = str(m.getName())
+                if "time" not in nm.lower():
+                    continue
+                rt = str(m.getReturnType().getName())
+                if rt not in ("java.lang.CharSequence", "java.lang.String"):
+                    continue
+                pts = [str(x.getName()) for x in m.getParameterTypes()]
+                if not any(x.endswith(".MessageObject") for x in pts):
+                    continue
+                names.append("%s(%s)" % (nm, ", ".join(x.split(".")[-1] for x in pts)))
+                self.hook_method(m, _TimeHook(self))
+                t += 1
+            bb = 0
+            for m in cell.getDeclaredMethods():
+                pts = m.getParameterTypes()
+                if (str(m.getName()) == "drawBackgroundInternal" and len(pts) == 2
+                        and str(pts[0].getName()) == "android.graphics.Canvas"
+                        and str(pts[1].getName()) == "boolean"):
+                    self.hook_method(m, _BubbleHook(self))
+                    bb += 1
+            try:
+                dd = 0
+                md_cls = _class("org.telegram.ui.ActionBar.MessageDrawable")
+                for m in md_cls.getDeclaredMethods():
+                    if str(m.getName()) in ("drawCached", "draw") and len(m.getParameterTypes()) >= 1:
+                        pts = m.getParameterTypes()
+                        if str(pts[0].getName()) == "android.graphics.Canvas":
+                            self.hook_method(m, _DrawCachedHook(self))
+                            dd += 1
+            except Exception:
+                _fail(traceback.format_exc())
+                dd = -1
+            STATE["hooks_bubble"] = "%d+%d" % (bb, dd)
+            for m in cell.getDeclaredMethods():
+                pts = m.getParameterTypes()
+                if (str(m.getName()) == "measureTime" and len(pts) == 1
+                        and str(pts[0].getName()).endswith(".MessageObject")):
+                    self.hook_method(m, _MeasureHook(self))
+                    names.append("measureTime(MessageObject)")
+                    t += 1
+            STATE["time_methods"] = "; ".join(names)
+            STATE["hooks_time"] = t
+            _log("timeString hooks: %d" % t)
+        except Exception:
+            _fail(traceback.format_exc())
+
+    # ----- settings -----
+    def _target(self):
+        try:
+            v = self.get_setting("target", "")
+            return int(v) if str(v).strip() else 0
+        except Exception:
+            return 0
+
+    def _account(self):
+        """Аккаунт, к которому привязан плагин (None — пока не выбран)."""
+        try:
+            v = str(self.get_setting("account", "")).strip()
+            return int(v) if v else None
+        except Exception:
+            return None
+
+    def _ignored(self):
+        try:
+            return set(int(x) for x in json.loads(self.get_setting("ignored", "[]")))
+        except Exception:
+            return set()
+
+    def _set_ignored(self, s):
+        self.set_setting("ignored", json.dumps(sorted(s)))
+
+    def create_settings(self):
+        t = self._target()
+        upd = globals().get("UPDATE_INFO") or {}
+        return [
+            Header(text="Deleted Saver"),
+            Text(text="Цвет мусорки: " + self._trash_hex(), on_click=lambda v: self._pick_color()),
+            Divider(text="Остальные настройки заблокированы и включены"),
+            Text(text="Версия: %s" % __version__),
+            Text(text="Группа: " + (str(t) if t else "не выбрана (напиши .ds set в нужной группе)")),
+            Divider(text=("Обновление: " + upd["result"]) if upd.get("result") else "Обновления проверяются раз в час"),
+        ]
+
+    def _clear_cache(self):
+        with self.lock:
+            self.db.execute("DELETE FROM msgs")
+            self.db.commit()
+            self.to_delete = []
+        try:
+            for n in os.listdir(self.media_dir):
+                os.remove(os.path.join(self.media_dir, n))
+        except Exception:
+            pass
+        self._toast("Кэш очищен")
+
+    # ----- ui -----
+    def _toast(self, text, error=False):
+        def _do():
+            try:
+                if error:
+                    BulletinHelper.show_error(text)
+                else:
+                    BulletinHelper.show_info(text)
+            except Exception:
+                pass
+        try:
+            run_on_ui_thread(_do)
+        except Exception:
+            pass
+
+    def _warn(self, text):
+        if time.time() - self._warn_ts > 60:
+            self._warn_ts = time.time()
+            self._toast(text, error=True)
+
+    def _dialog(self, title, text):
+        def _do():
+            try:
+                from ui.alert import AlertDialogBuilder
+                from client_utils import get_last_fragment
+                act = get_last_fragment().getParentActivity()
+                b = AlertDialogBuilder(act)
+                b.set_title(title)
+                b.set_message(text)
+                b.set_positive_button("OK", lambda b_, w: b_.dismiss())
+                b.show()
+            except Exception:
+                self._toast(text)
+        try:
+            run_on_ui_thread(_do)
+        except Exception:
+            self._toast(text)
+
+    # ----- дамп классов в файл -----
+    @staticmethod
+    def _for_name(name):
+        try:
+            loader = jclass("org.telegram.messenger.ApplicationLoader").applicationContext.getClassLoader()
+            return jclass("java.lang.Class").forName(name, False, loader)
+        except Exception:
+            return jclass("java.lang.Class").forName(name)
+
+    def _dump_class(self, w, name, methods=False, filt=None):
+        try:
+            c = self._for_name(name)
+            sup = c.getSuperclass()
+            w("%s  extends %s" % (name, sup.getName() if sup is not None else "-"))
+            fs = c.getDeclaredFields()
+            for i in range(len(fs)):
+                f = fs[i]
+                w("    FIELD %s : %s" % (f.getName(), f.getType().getSimpleName()))
+            if methods:
+                ms = c.getDeclaredMethods()
+                for i in range(len(ms)):
+                    s = str(ms[i].toString())
+                    if filt is None or filt(s):
+                        w("    METHOD " + s)
+        except Exception as e:
+            w("!! %s: %s" % (name, e))
+
+    def _save_dump(self, text):
+        name = "deleted_saver_dump_%s.txt" % time.strftime("%Y%m%d_%H%M%S")
+        data = text.encode("utf-8")
+        try:
+            ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+            cv = jclass("android.content.ContentValues")()
+            cv.put("_display_name", name)
+            cv.put("mime_type", "text/plain")
+            cv.put("relative_path", "Download")
+            res = ctx.getContentResolver()
+            uri = res.insert(jclass("android.provider.MediaStore$Downloads").EXTERNAL_CONTENT_URI, cv)
+            stream = res.openOutputStream(uri)
+            stream.write(jarray(jbyte)(data))
+            stream.close()
+            return "Загрузки (Download) / " + name
+        except Exception:
+            _fail(traceback.format_exc())
+        try:
+            base = jclass("org.telegram.messenger.ApplicationLoader").applicationContext.getFilesDir().getAbsolutePath()
+            p = os.path.join(str(base), name)
+            with open(p, "wb") as f:
+                f.write(data)
+            return p
+        except Exception:
+            _fail(traceback.format_exc())
+        return None
+
+    def _full_dump(self):
+        """Полный дамп всех классов приложения (кроме TLRPC): поля, конструкторы, методы -> .txt.gz в Загрузки."""
+        ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+        names = set()
+        info = ctx.getApplicationInfo()
+        paths = [str(info.sourceDir)]
+        try:
+            sp = info.splitSourceDirs
+            if sp is not None:
+                for i in range(len(sp)):
+                    paths.append(str(sp[i]))
+        except Exception:
+            pass
+        DexFile = jclass("dalvik.system.DexFile")
+        for pth in paths:
+            try:
+                df = DexFile(pth)
+                en = df.entries()
+                while en.hasMoreElements():
+                    n = str(en.nextElement())
+                    if (n.startswith("org.telegram.") or n.startswith("com.exteragram.")) \
+                            and not n.startswith("org.telegram.tgnet.TLRPC$") \
+                            and not n.startswith("org.telegram.tgnet.tl.") \
+                            and "$$ExternalSyntheticLambda" not in n and "$$Lambda" not in n:
+                        names.add(n)
+                df.close()
+            except Exception:
+                _fail(traceback.format_exc())
+        names = sorted(names)
+        name = "deleted_saver_FULL_%s.txt.gz" % time.strftime("%Y%m%d_%H%M%S")
+        out = None
+        where = None
+        try:
+            cv = jclass("android.content.ContentValues")()
+            cv.put("_display_name", name)
+            cv.put("mime_type", "application/gzip")
+            cv.put("relative_path", "Download")
+            res = ctx.getContentResolver()
+            uri = res.insert(jclass("android.provider.MediaStore$Downloads").EXTERNAL_CONTENT_URI, cv)
+            out = res.openOutputStream(uri)
+            where = "Загрузки (Download) / " + name
+        except Exception:
+            _fail(traceback.format_exc())
+            where = os.path.join(str(ctx.getFilesDir().getAbsolutePath()), name)
+            out = jclass("java.io.FileOutputStream")(where)
+        gz = jclass("java.util.zip.GZIPOutputStream")(out, 65536)
+        buf = []
+        size = [0]
+
+        def flush():
+            if buf:
+                data = ("\n".join(buf) + "\n").encode("utf-8", "replace")
+                gz.write(jarray(jbyte)(data))
+                buf.clear()
+
+        def w(line):
+            buf.append(line)
+            if len(buf) >= 400:
+                flush()
+        w("Deleted Saver FULL dump, плагин v%s, %s, классов: %d" % (__version__, time.strftime("%Y-%m-%d %H:%M:%S"), len(names)))
+        try:
+            w("Telegram build: %s" % jclass("org.telegram.messenger.BuildVars").BUILD_VERSION_STRING)
+        except Exception:
+            pass
+        done = 0
+        for n in names:
+            try:
+                c = self._for_name(n)
+            except BaseException as e:
+                w("!! %s: %s" % (n, str(e)[:80]))
+                continue
+            try:
+                sup = c.getSuperclass()
+                w("")
+                w("CLASS %s  extends %s" % (n, sup.getName() if sup is not None else "-"))
+                try:
+                    itf = c.getInterfaces()
+                    if len(itf):
+                        w("    IMPLEMENTS " + ", ".join(str(itf[i].getName()) for i in range(len(itf))))
+                except BaseException:
+                    pass
+                for getter, tag in (("getDeclaredFields", "F"), ("getDeclaredConstructors", "C"), ("getDeclaredMethods", "M")):
+                    try:
+                        arr = getattr(c, getter)()
+                        for i in range(len(arr)):
+                            t = str(arr[i].toString())
+                            if "lambda$" in t:
+                                continue
+                            w("    %s %s" % (tag, t))
+                    except BaseException as e:
+                        w("    !! %s: %s" % (tag, str(e)[:80]))
+            except BaseException as e:
+                w("!! %s: %s" % (n, str(e)[:80]))
+            done += 1
+        flush()
+        gz.close()
+        self._dialog("Полный дамп готов", "Классов: %d\nФайл: %s" % (done, where))
+
+    def _dump(self, acc):
+        _dex_index()
+        names = sorted(set(_DEX_ALL))
+        lines = []
+        w = lines.append
+        w("Deleted Saver dump, плагин v%s, %s" % (__version__, time.strftime("%Y-%m-%d %H:%M:%S")))
+        for label, getter in (
+            ("Telegram build", lambda: jclass("org.telegram.messenger.BuildVars").BUILD_VERSION_STRING),
+            ("TL layer", lambda: jclass("org.telegram.tgnet.TLRPC").LAYER),
+            ("Android SDK", lambda: jclass("android.os.Build$VERSION").SDK_INT),
+        ):
+            try:
+                w("%s: %s" % (label, getter()))
+            except Exception as e:
+                w("%s: ? (%s)" % (label, e))
+        w("Классов в списке (tgnet + messenger): %d" % len(names))
+        w("")
+
+        rx_forum = re.compile(r"forum|topic", re.I)
+        rx_key = re.compile(r"(?:^|[$_.])sendMessage$|InputReplyToMessage$")
+        tg = [n for n in names if n.startswith("org.telegram.tgnet")]
+        cand = [n for n in tg if rx_forum.search(n) or rx_key.search(n)][:400]
+
+        w("=== 1. FORUM / TOPIC / sendMessage: имена классов и их поля (%d) ===" % len(cand))
+        for n in cand:
+            self._dump_class(w, n)
+        w("")
+
+        w("=== 2. Методы контроллеров ===")
+        self._dump_class(w, "org.telegram.ui.Cells.ChatMessageCell", methods=True,
+                         filt=lambda s: "ime" in s and "MessageObject" in s)
+        self._dump_class(w, "org.telegram.messenger.MessagesController", methods=True,
+                         filt=lambda s: "deleteMessages" in s)
+        self._dump_class(w, "org.telegram.messenger.TopicsController", methods=True)
+        self._dump_class(
+            w, "org.telegram.messenger.MessagesController", methods=True,
+            filt=lambda s: ("opic" in s) or ("getInputPeer" in s) or ("getInputChannel" in s) or ("processUpdates" in s))
+        self._dump_class(
+            w, "org.telegram.tgnet.ConnectionsManager", methods=True, filt=lambda s: "sendRequest" in s)
+        self._dump_class(
+            w, "org.telegram.tgnet.RequestDelegate", methods=True)
+        w("")
+
+        w("=== 3. ВСЕ классы org.telegram.tgnet и org.telegram.messenger (%d) ===" % len(names))
+        for n in names:
+            w(n)
+
+        text = "\n".join(lines)
+        path = self._save_dump(text)
+        head = "\n".join(c.split(".")[-1] for c in cand[:10])
+        if path:
+            self._dialog("Дамп сохранён", "%s\n\nРазмер: %d КБ\nforum/topic-классов: %d\n\nПервые:\n%s" % (
+                path, len(text) // 1024, len(cand), head))
+        else:
+            self._dialog("Дамп не сохранён", "Не удалось записать файл. Ошибка: %s" % (STATE["last_error"] or "?"))
+
+    def _show_classes(self):
+        lines = []
+        for n in ("TL_messages_createForumTopic", "TL_messages_editForumTopic", "TL_messages_getForumTopics",
+                  "TL_messages_sendMessage", "TL_inputReplyToMessage"):
+            try:
+                lines.append("%s → %s" % (n, str(_tl(n))))
+            except Exception as e:
+                lines.append("%s → НЕТ" % n)
+        lines.append("Индекс dex: %d классов" % len(_dex_index()))
+        self._dialog("TL-классы", "\n".join(lines))
+
+    def _run_test(self, acc, dialog):
+        target = self._target()
+        if not target:
+            self._toast("Сначала напиши .ds set в группе назначения", True)
+            return
+        STATE["last_error"] = ""
+        topic = self._ensure_topic(acc, dialog, target)
+        if not topic:
+            self._toast("Тест: тема не создана. " + (STATE["last_error"] or "см. .ds status"), True)
+            return
+        err = self._send(acc, target, topic, "✅ Deleted Saver: тест отправки")
+        if err:
+            self._toast("Тест: ошибка отправки: %s" % err, True)
+        else:
+            self._toast("Тест: отправлено, смотри тему «%s»" % self._title(acc, dialog))
+
+    # ----- commands -----
+    def on_send_message_hook(self, account, params):
+        try:
+            msg = getattr(params, "message", None)
+            if not isinstance(msg, str) or not msg.startswith(".ds"):
+                return HookResult()
+            parts = msg.strip().split()
+            if parts[0] != ".ds":
+                return HookResult()
+            cmd = parts[1].lower() if len(parts) > 1 else "help"
+            dialog = int(params.peer)
+            self._command(int(account), dialog, cmd)
+            return HookResult(strategy=HookStrategy.CANCEL)
+        except Exception:
+            _fail(traceback.format_exc())
+            return HookResult()
+
+    def _command(self, acc, dialog, cmd):
+        mc = jclass("org.telegram.messenger.MessagesController").getInstance(acc)
+        if cmd == "set":
+            if dialog > 0:
+                self._toast("Нужна группа, а не личный чат", True)
+                return
+            chat = mc.getChat(-dialog)
+            if chat is None or not getattr(chat, "forum", False):
+                self._toast("В этой группе не включены темы (Forum)", True)
+                return
+            self.set_setting("target", str(dialog))
+            try:
+                self.set_setting("target_hash", str(int(chat.access_hash)))
+            except Exception:
+                pass
+            # плагин работает только с аккаунтом, в котором выполнена .ds set
+            self.set_setting("account", str(acc))
+            with self.lock:
+                self.db.execute("DELETE FROM msgs WHERE acc<>?", (acc,))
+                self.db.execute("DELETE FROM topics WHERE acc<>?", (acc,))
+                self.db.commit()
+            self._toast("Группа выбрана: %s. Плагин работает только с этим аккаунтом" % getattr(chat, "title", dialog))
+        elif cmd == "update":
+            fn = globals().get("_ds_update_now")
+            if fn is None:
+                self._toast("Автообновление недоступно (плагин запущен без загрузчика)", error=True)
+            else:
+                self._toast("Проверяю обновление…")
+                threading.Thread(target=lambda: self._toast(fn() or "Готово"), daemon=True).start()
+        elif cmd == "status":
+            t = self._target()
+            with self.lock:
+                n = self.db.execute("SELECT COUNT(*) c FROM msgs").fetchone()["c"]
+                k = self.db.execute("SELECT COUNT(*) c FROM topics").fetchone()["c"]
+                ec = self.db.execute("SELECT COUNT(*) c FROM edits").fetchone()["c"]
+            self._dialog("Deleted Saver %s" % __version__, (
+                "Группа: %s\nАккаунт плагина: %s (текущий: %d)\nВключён: %s\n"
+                "Хуков уведомлений: %d, удаления: %d, обновлений: %d, времени: %d, push: %d, пузырь: %s\n"
+                "Оставлено в чатах (как в Ayu): %d, правок в истории: %d, пункт меню: %s\n"
+                "Событий поймано: %d\nВ кэше: %d (записано: %d)\n"
+                "Удалений замечено: %d\nОтправлено: %d\nМедиа: задач %d, скачано %d, ошибок %d, отправлено %d\n"
+                "Последний пропуск медиа: %s\nМетоды времени: %s\nПоследняя ошибка: %s") % (
+                self._title(acc, t) if t else "не выбрана", self._account(), acc,
+                "да" if self.get_setting("enabled", True) else "нет",
+                STATE["hooks_nc"], STATE["hooks_del"], STATE["hooks_upd"], STATE["hooks_time"], STATE["hooks_push"], STATE["hooks_bubble"], len(self.kept), ec,
+                "да" if STATE["menu"] else "нет",
+                STATE["seen"], n, STATE["cached"],
+                STATE["dels"], STATE["sent"], STATE["media_jobs"], STATE["media_ok"], STATE["media_fail"],
+                STATE["media_sent"], STATE["media_skip"] or "нет", STATE["time_methods"] or "нет", STATE["last_error"] or "нет"))
+        elif cmd == "ignore":
+            s = self._ignored()
+            if dialog in s:
+                s.discard(dialog)
+                self._toast("Чат больше не игнорируется")
+            else:
+                s.add(dialog)
+                self._toast("Чат игнорируется")
+            self._set_ignored(s)
+        elif cmd == "ignored":
+            s = self._ignored()
+            self._toast("Игнор: " + (", ".join(self._title(acc, d) for d in s) if s else "пусто"))
+        elif cmd == "sync":
+            self.q.put(("rename", acc))
+            self._toast("Проверяю названия тем…")
+        elif cmd == "test":
+            self._toast("Тест: создаю тему и шлю сообщение…")
+            self.q.put(("test", acc, dialog))
+        elif cmd == "full":
+            self._toast("Полный дамп запущен, это займёт 1–3 минуты. Не закрывай приложение")
+            self.q.put(("full",))
+        elif cmd == "dump":
+            self._toast("Собираю дамп классов, подожди несколько секунд…")
+            self.q.put(("dump", acc))
+        elif cmd in ("media", "log"):
+            self._dialog("Журнал событий", "\n".join(self.mlog) or "пусто: медиа-событий не было")
+        elif cmd == "classes":
+            self._toast("Ищу TL-классы…")
+            self.q.put(("classes",))
+        elif cmd == "clear":
+            self._clear_cache()
+        else:
+            self._toast(".ds set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update")
+
+    # ----- notification hook (UI thread; быстро!) -----
+    def _on_notification(self, param):
+        args = param.args
+        nid = int(args[0])
+        if nid not in (self.ID_NEW, self.ID_DELETED, self.ID_REPLACE, self.ID_LOAD, self.ID_IFACE, self.ID_RECV):
+            return
+        STATE["seen"] += 1
+        if not self.get_setting("enabled", True):
+            return
+        acc = _get_field(param.thisObject, "currentAccount")
+        if acc is None or int(acc) < 0:
+            return
+        acc = int(acc)
+        bound = self._account()
+        if bound is not None and acc != bound:
+            return
+        arr = args[1]
+        n = len(arr) if arr is not None else 0
+
+        if nid == self.ID_NEW and n >= 2:
+            if n > 2 and arr[2] is True:
+                return
+            tgt = self._target()
+            for mo in _jlist(arr[1]):
+                self._buf_seen_copy(acc, mo, tgt)
+                rec = self._extract(acc, mo, True)
+                if rec and rec["dialog"] != tgt:  # свои пересылки в группе назначения не кэшируем
+                    self.q.put(("new", rec))
+                    if rec["kind"] in BUFFER_KINDS and not rec["out"] and self._is_buf_chat(acc, rec["dialog"]):
+                        threading.Thread(target=self._buf_forward, args=(acc, rec, mo), daemon=True).start()
+        elif nid == self.ID_LOAD and n >= 3 and arr[2] is not None and hasattr(arr[2], "size"):
+            for mo in _jlist(arr[2]):
+                rec = self._extract(acc, mo)
+                if rec:
+                    self.q.put(("load", rec))
+        elif nid == self.ID_REPLACE and n >= 2:
+            for mo in _jlist(arr[1]):
+                rec = self._extract(acc, mo)
+                if rec:
+                    self.q.put(("edit", rec))
+        elif nid == self.ID_DELETED and n >= 1:
+            if n > 2 and arr[2] is True:
+                return
+            ids = [int(x) for x in _jlist(arr[0])]
+            chan = int(arr[1]) if n > 1 and arr[1] is not None else 0
+            self.q.put(("del", acc, chan, ids))
+        elif nid == self.ID_RECV and n >= 4:
+            # моё сообщение получило настоящий id (до этого жило под временным)
+            chan = 0
+            try:
+                m = arr[2]
+                if m is not None and m.peer_id is not None:
+                    chan = int(m.peer_id.channel_id)
+            except Exception:
+                pass
+            self.q.put(("rekey", acc, chan, int(arr[0]), int(arr[1])))
+            if int(arr[0]) in self.buf_temp:
+                self.q.put(("bufrecv", acc, int(arr[0]), int(arr[1]), arr[2]))
+        elif nid == self.ID_IFACE and n >= 1:
+            try:
+                if int(arr[0]) & self.NAME_MASK:
+                    self.q.put(("rename", acc))
+            except Exception:
+                pass
+
+    @staticmethod
+    def _media_kind(mo):
+        """photo / voice / round / video / file / '' — что умеем сохранять файлом."""
+        try:
+            if mo.messageOwner.media is None:
+                return ""
+            if mo.isVoice():
+                return "voice"
+            if mo.isRoundVideo():
+                return "round"
+            if mo.isSticker() or mo.isGif():
+                return ""
+            if mo.isPhoto():
+                return "photo"
+            if mo.isVideo():
+                return "video"
+            if mo.getDocument() is not None:
+                return "file"
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _doc_blob(doc):
+        """TL_document -> bytes (для повторной загрузки с теми же атрибутами: длительность, волна, кружок)."""
+        if doc is None:
+            return None
+        SD = jclass("org.telegram.tgnet.SerializedData")
+        try:
+            sd = SD()
+        except Exception:
+            sd = SD(4096)
+        doc.serializeToStream(sd)
+        return bytes(b & 0xFF for b in sd.toByteArray())
+
+    def _extract(self, acc, mo, want_media=False):
+        try:
+            o = mo.messageOwner
+            if o is None or o.action is not None:
+                return None
+            mc = jclass("org.telegram.messenger.MessagesController").getInstance(acc)
+            dialog = int(mo.getDialogId())
+            peer = o.peer_id
+            chan = int(peer.channel_id) if peer is not None else 0
+            sender_id, sender = 0, ""
+            f = o.from_id
+            if f is not None:
+                if int(f.user_id):
+                    sender_id = int(f.user_id)
+                    sender = self._user_name(mc.getUser(sender_id))
+                elif int(f.channel_id):
+                    sender_id = -int(f.channel_id)
+                    ch = mc.getChat(int(f.channel_id))
+                    sender = str(ch.title) if ch is not None else ""
+                elif int(f.chat_id):
+                    sender_id = -int(f.chat_id)
+                    ch = mc.getChat(int(f.chat_id))
+                    sender = str(ch.title) if ch is not None else ""
+            elif dialog > 0:
+                sender_id = dialog
+                sender = self._user_name(mc.getUser(dialog))
+            rec = {
+                "acc": acc, "chan": chan, "mid": int(o.id), "dialog": dialog,
+                "sender_id": sender_id, "sender": sender,
+                "text": str(o.message or ""), "media": self._media_desc(mo),
+                "date": int(o.date), "edit_date": int(o.edit_date or 0), "out": 1 if o.out else 0,
+                "kind": "", "doc": None, "size": 0, "mo": None,
+            }
+            if want_media:
+                kind = self._media_kind(mo)
+                rec["kind"] = kind
+                if kind:
+                    rec["mo"] = mo
+                    d = mo.getDocument()
+                    if d is not None:
+                        rec["size"] = int(d.size)
+                    if kind != "photo":
+                        try:
+                            rec["doc"] = self._doc_blob(d)
+                        except Exception:
+                            _fail(traceback.format_exc())
+            return rec
+        except Exception:
+            _fail(traceback.format_exc())
+            return None
+
+    @staticmethod
+    def _user_name(u):
+        if u is None:
+            return ""
+        try:
+            name = str(jclass("org.telegram.messenger.UserObject").getUserName(u))
+        except Exception:
+            name = str(getattr(u, "first_name", "") or "")
+        un = getattr(u, "username", None)
+        if un:
+            name += " (@%s)" % un
+        return name
+
+    @staticmethod
+    def _media_desc(mo):
+        o = mo.messageOwner
+        if o.media is None:
+            return ""
+        try:
+            if mo.isVoice():
+                return "🎤 Голосовое"
+            if mo.isRoundVideo():
+                return "⭕ Видеосообщение"
+            if mo.isSticker():
+                return "🙂 Стикер"
+            if mo.isGif():
+                return "GIF"
+            if mo.isVideo():
+                return "🎬 Видео"
+            if mo.isMusic():
+                return "🎵 Музыка"
+            if mo.isPhoto():
+                return "📷 Фото"
+        except Exception:
+            pass
+        name = str(o.media.getClass().getSimpleName())
+        if "WebPage" in name:
+            return ""
+        if "Photo" in name:
+            return "📷 Фото"
+        if "Document" in name:
+            return "📎 Файл"
+        if "Geo" in name or "Venue" in name:
+            return "📍 Геопозиция"
+        if "Contact" in name:
+            return "👤 Контакт"
+        if "Poll" in name:
+            return "📊 Опрос"
+        return "📎 Вложение"
+
+    # ───────────── БУФЕР: пересылка в General сразу, перенос в тему при удалении ─────────────
+    def _is_buf_chat(self, acc, dialog):
+        if not BUFFER_CHATS:
+            return False
+        title = None
+        for x in BUFFER_CHATS:
+            if isinstance(x, int):
+                if int(dialog) == x:
+                    return True
+            else:
+                if title is None:
+                    title = str(self._title(acc, dialog)).lower()
+                if str(x).lower().lstrip("@") in title:
+                    return True
+        return False
+
+    def _buf_seen_copy(self, acc, mo, tgt):
+        """Ловим временную копию собственной пересылки в группе назначения."""
+        try:
+            w = self.buf_wait
+            if not w or not tgt or time.time() - w[3] > 12:
+                return
+            if int(mo.getDialogId()) != int(tgt) or not mo.messageOwner.out:
+                return
+            if mo.messageOwner.fwd_from is None:
+                return
+            self.buf_temp[int(mo.getId())] = (w[0], w[1], w[2])
+            self.buf_wait = None
+            self.buf_event.set()
+        except Exception:
+            _fail(traceback.format_exc())
+
+    def _buf_forward(self, acc, rec, mo):
+        tgt = self._target()
+        if not tgt or not self.get_setting("enabled", True) or rec["dialog"] == tgt:
+            return
+        with self.buf_lock:
+            try:
+                self._ensure_chat(acc, tgt)
+                lst = jclass("java.util.ArrayList")()
+                lst.add(mo)
+                self.buf_event.clear()
+                self.buf_wait = (acc, rec["chan"], rec["mid"], time.time())
+                SMH = jclass("org.telegram.messenger.SendMessagesHelper").getInstance(acc)
+                SMH.sendMessage(lst, int(tgt), False, False, True, 0, None, -1, 0)
+                if not self.buf_event.wait(10):
+                    self.buf_wait = None
+                    self._mlog("буфер: копия не появилась (%s #%s) — пересылка запрещена?" % (rec["kind"], rec["mid"]))
+                else:
+                    self._mlog("буфер: %s #%s ушло в General" % (rec["kind"], rec["mid"]))
+            except Exception:
+                self.buf_wait = None
+                _fail(traceback.format_exc())
+
+    def _buf_recv(self, acc, old, new, msg):
+        key = self.buf_temp.pop(old, None)
+        if key is None:
+            return
+        _acc, chan, mid = key
+        try:
+            copy = jclass("org.telegram.messenger.MessageObject")(int(acc), msg, False, False)
+            self.buf_mo[(acc, chan, mid)] = copy
+        except Exception:
+            _fail(traceback.format_exc())
+        with self.lock:
+            row = self.db.execute("SELECT dialog FROM msgs WHERE acc=? AND chan=? AND mid=?", (acc, chan, mid)).fetchone()
+            self.db.execute(
+                "INSERT OR REPLACE INTO buf(acc, chan, mid, dialog, copy_id, ts) VALUES(?,?,?,?,?,?)",
+                (acc, chan, mid, int(row["dialog"]) if row else 0, int(new), int(time.time())))
+            self.db.commit()
+        self._mlog("буфер: копия #%d сохранена для #%d" % (new, mid))
+
+    def _buf_has(self, acc, chan, mid):
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM buf WHERE acc=? AND chan=? AND mid=?", (acc, chan, mid)).fetchone() is not None
+
+    def _buf_pop(self, acc, chan, mid):
+        with self.lock:
+            r = self.db.execute("SELECT * FROM buf WHERE acc=? AND chan=? AND mid=?", (acc, chan, mid)).fetchone()
+            if r is not None:
+                self.db.execute("DELETE FROM buf WHERE acc=? AND chan=? AND mid=?", (acc, chan, mid))
+                self.db.commit()
+        return r
+
+    def _buf_delete_copy(self, acc, copy_id):
+        tgt = self._target()
+        if not tgt or not copy_id:
+            return
+        try:
+            ids = jclass("java.util.ArrayList")()
+            ids.add(jint(int(copy_id)))
+            mc = jclass("org.telegram.messenger.MessagesController").getInstance(acc)
+            mc.deleteMessages(ids, None, None, int(tgt), 0, True, 0)
+        except Exception:
+            _fail(traceback.format_exc())
+
+    def _buf_move(self, acc, row, buf, block):
+        """Пересылает копию из General в тему чата (с подписью-заголовком) и стирает её из General."""
+        tgt = self._target()
+        try:
+            copy = self.buf_mo.pop((acc, row["chan"], row["mid"]), None)
+            if copy is None:
+                self._mlog("буфер: копии нет в памяти (перезапуск?) — иду обычным путём")
+                self._buf_delete_copy(acc, buf["copy_id"])
+                return False
+            self._ensure_chat(acc, tgt)
+            topic = self._ensure_topic(acc, row["dialog"], tgt)
+            if not topic:
+                return False
+            if not self._topic_alive(acc, tgt, topic):
+                self._forget_topic(acc, row["dialog"], tgt)
+                topic = self._ensure_topic(acc, row["dialog"], tgt)
+                if not topic:
+                    return False
+            for chunk in _chunks(block):
+                if self._send(acc, tgt, topic, chunk):
+                    break
+            lst = jclass("java.util.ArrayList")()
+            lst.add(copy)
+            root = self._topic_root(acc, tgt, topic)
+            jclass("org.telegram.messenger.SendMessagesHelper").getInstance(acc).sendMessage(
+                lst, int(tgt), False, False, True, 0, root, -1, 0)
+            STATE["media_sent"] += 1
+            self._mlog("буфер: #%s перенесено в тему %s" % (row["mid"], topic))
+            time.sleep(2)  # даём пересылке уйти, потом чистим General
+            self._buf_delete_copy(acc, buf["copy_id"])
+            return True
+        except Exception:
+            _fail(traceback.format_exc())
+            return False
+
+    def _buf_sweep(self):
+        cutoff = int(time.time()) - BUFFER_TTL_H * 3600
+        with self.lock:
+            old = self.db.execute("SELECT * FROM buf WHERE ts<?", (cutoff,)).fetchall()
+            self.db.execute("DELETE FROM buf WHERE ts<?", (cutoff,))
+            self.db.commit()
+        for r in old:
+            self.buf_mo.pop((r["acc"], r["chan"], r["mid"]), None)
+            self._buf_delete_copy(r["acc"], r["copy_id"])
+
+    # ───────────── worker thread ─────────────
+    def _worker(self):
+        while True:
+            job = self.q.get()
+            if job is None:
+                break
+            try:
+                k = job[0]
+                if k == "rekey":
+                    self._rekey(job[1], job[2], job[3], job[4])
+                elif k == "new":
+                    self._store(job[1], True)
+                    if job[1].get("mo") is not None:
+                        STATE["media_jobs"] += 1
+                        self._mlog("в очереди %s #%s" % (job[1]["kind"], job[1]["mid"]))
+                        self.mq.put((job[1], job[1]["mo"]))  # скачивание — в отдельном потоке
+                elif k == "load":
+                    self._store(job[1], False)
+                elif k == "edit":
+                    self._on_edit(job[1])
+                elif k == "del":
+                    self._on_delete(job[1], job[2], job[3])
+                elif k == "rename":
+                    self._rename_scan(job[1])
+                elif k == "test":
+                    self._run_test(job[1], job[2])
+                elif k == "classes":
+                    self._show_classes()
+                elif k == "dump":
+                    self._dump(job[1])
+                elif k == "full":
+                    self._full_dump()
+            except Exception:
+                _fail(traceback.format_exc())
+
+    # ----- db -----
+    def _store(self, r, replace):
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO msgs(acc,chan,mid,dialog,sender_id,sender,text,media,date,edit_date,out,kind,doc) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (r["acc"], r["chan"], r["mid"], r["dialog"], r["sender_id"], r["sender"],
+                 r["text"], r["media"], r["date"], r["edit_date"], r["out"], r.get("kind") or "", r.get("doc")))
+            if replace and cur.rowcount == 0:
+                # запись уже есть: обновляем текст, но не трогаем kind/doc/media_path (скачанный файл)
+                self.db.execute(
+                    "UPDATE msgs SET dialog=?, sender_id=?, sender=?, text=?, media=?, date=?, edit_date=?, out=? "
+                    "WHERE acc=? AND chan=? AND mid=?",
+                    (r["dialog"], r["sender_id"], r["sender"], r["text"], r["media"], r["date"],
+                     r["edit_date"], r["out"], r["acc"], r["chan"], r["mid"]))
+            self._insert_count += 1
+            STATE["cached"] += 1
+            if self._insert_count % 500 == 0:
+                self.db.execute(
+                    "DELETE FROM msgs WHERE rowid <= (SELECT MAX(rowid) FROM msgs) - ?", (CACHE_LIMIT,))
+                self.db.execute(
+                    "DELETE FROM edits WHERE rowid <= (SELECT MAX(rowid) FROM edits) - ?", (EDITS_LIMIT,))
+            self.db.commit()
+
+    # ----- история правок + пункт «История» в меню сообщения -----
+    def _record_edit(self, rec, old):
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO edits(acc,chan,mid,dialog,ts,old,new) VALUES(?,?,?,?,?,?,?)",
+                (rec["acc"], rec["chan"], rec["mid"], rec["dialog"],
+                 rec["edit_date"] or int(time.time()), old, rec["text"]))
+            self.db.commit()
+
+    def _add_history_item(self):
+        try:
+            from base_plugin import MenuItemData, MenuItemType
+            kw = dict(
+                menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
+                text="История",
+                icon="msg_log",  # планшет с зажимом
+                on_click=self._on_history_click,
+                priority=5,
+            )
+            if not self.get_setting("hist_always", False):
+                kw["condition"] = "message != null && message.messageOwner != null && message.messageOwner.edit_date != 0"
+            self.add_menu_item(MenuItemData(**kw))
+            STATE["menu"] = 1
+        except Exception:
+            _fail(traceback.format_exc())
+
+    def _on_history_click(self, context):
+        try:
+            mo = context.get("message")
+            if mo is None:
+                return
+            acc = context.get("account")
+            acc = int(acc) if acc is not None else int(self._account() or 0)
+            chan = 0
+            try:
+                p = mo.messageOwner.peer_id
+                chan = int(p.channel_id) if p is not None else 0
+            except Exception:
+                pass
+            mid = int(mo.getId())
+            with self.lock:
+                rows = self.db.execute(
+                    "SELECT ts, old, new FROM edits WHERE acc=? AND chan=? AND mid=? ORDER BY ts, rowid",
+                    (acc, chan, mid)).fetchall()
+            if not rows:
+                self._toast("Истории правок нет: плагин не видел исходный текст", True)
+                return
+            first = rows[0]
+            parts = ["Оригинал · %s\n%s" % (
+                _fmt_time(mo.messageOwner.date), first["old"] if first["old"] is not None else "(оригинал неизвестен)")]
+            for i, r in enumerate(rows, 1):
+                parts.append("Правка %d · %s\n%s" % (i, _fmt_time(r["ts"]), r["new"] if r["new"] else "(пусто)"))
+            self._dialog("История сообщения", "\n\n".join(parts))
+        except Exception:
+            _fail(traceback.format_exc())
+
+    def _rekey(self, acc, chan, old, new):
+        if old == new:
+            return
+        if len(self.rekeyed) > 3000:
+            self.rekeyed.clear()
+        self.rekeyed[(acc, chan, old)] = new
+        with self.lock:
+            self.db.execute(
+                "UPDATE OR REPLACE msgs SET mid=? WHERE acc=? AND chan=? AND mid=?", (new, acc, chan, old))
+            self.db.commit()
+
+    def _hex(self, key, default):
+        v = str(self.get_setting(key, default) or "").strip()
+        if re.fullmatch(r"#[0-9a-fA-F]{6}", v):
+            return v.upper()
+        return default
+
+    def _trash_hex(self):
+        return self._hex("trash_color", "#B4B4B4")
+
+    def _pick_color(self, key="trash_color", default="#B4B4B4", title="Цвет мусорки"):
+        def _do():
+            try:
+                from client_utils import get_last_fragment
+                act = get_last_fragment().getParentActivity()
+                hx = self._hex(key, default)
+                rgb = [int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16)]
+                dens = float(act.getResources().getDisplayMetrics().density)
+                dp = lambda x: int(x * dens)
+                Color = jclass("android.graphics.Color")
+                box = jclass("android.widget.LinearLayout")(act)
+                box.setOrientation(1)
+                box.setPadding(dp(22), dp(12), dp(22), dp(4))
+                prev = jclass("android.widget.TextView")(act)
+                prev.setGravity(17)
+                prev.setTextSize(16.0)
+                prev.setPadding(0, dp(14), 0, dp(14))
+                lp = jclass("android.widget.LinearLayout$LayoutParams")(-1, -2)
+                lp.bottomMargin = dp(8)
+                box.addView(prev, lp)
+                bars = []
+
+                def refresh():
+                    r, g, b = [int(x.getProgress()) for x in bars]
+                    h = "#%02X%02X%02X" % (r, g, b)
+                    prev.setBackgroundColor(Color.rgb(r, g, b))
+                    prev.setText(h)
+                    lum = 0.299 * r + 0.587 * g + 0.114 * b
+                    prev.setTextColor(Color.BLACK if lum > 140 else Color.WHITE)
+                listener = _SeekListener(refresh)
+                for name, val in zip(("R", "G", "B"), rgb):
+                    row = jclass("android.widget.LinearLayout")(act)
+                    row.setOrientation(0)
+                    row.setGravity(16)
+                    lab = jclass("android.widget.TextView")(act)
+                    lab.setText(name)
+                    row.addView(lab)
+                    sb = jclass("android.widget.SeekBar")(act)
+                    sb.setMax(255)
+                    sb.setProgress(val)
+                    sb.setOnSeekBarChangeListener(listener)
+                    bars.append(sb)
+                    row.addView(sb, jclass("android.widget.LinearLayout$LayoutParams")(0, -2, 1.0))
+                    box.addView(row)
+                refresh()
+
+                def save(*a):
+                    r, g, b = [int(x.getProgress()) for x in bars]
+                    self.set_setting(key, "#%02X%02X%02X" % (r, g, b))
+                    self._trash_dr = None
+                    self._toast("Цвет сохранён. У открытых сообщений обновится при перезаходе в чат")
+
+                def reset(*a):
+                    self.set_setting(key, default)
+                    self._trash_dr = None
+                    self._toast("Цвет сброшен")
+
+                class _Click(dynamic_proxy(jclass("android.content.DialogInterface$OnClickListener"))):
+                    def __init__(self, fn):
+                        super().__init__()
+                        self.fn = fn
+
+                    def onClick(self, d, w):
+                        try:
+                            self.fn()
+                        except Exception:
+                            _fail(traceback.format_exc())
+
+                b = jclass("android.app.AlertDialog$Builder")(act)
+                b.setTitle(title)
+                b.setView(box)
+                b.setPositiveButton("Сохранить", _Click(save))
+                b.setNeutralButton("Сбросить", _Click(reset))
+                b.setNegativeButton("Отмена", None)
+                b.show()
+            except Exception:
+                _fail(traceback.format_exc())
+                self._toast("Не удалось открыть выбор цвета", error=True)
+        run_on_ui_thread(_do)
+
+    def _pick_pct(self):
+        def _do():
+            try:
+                from client_utils import get_last_fragment
+                act = get_last_fragment().getParentActivity()
+                dens = float(act.getResources().getDisplayMetrics().density)
+                box = jclass("android.widget.LinearLayout")(act)
+                box.setOrientation(1)
+                box.setPadding(int(22 * dens), int(14 * dens), int(22 * dens), int(4 * dens))
+                lab = jclass("android.widget.TextView")(act)
+                lab.setTextSize(16.0)
+                box.addView(lab)
+                sb = jclass("android.widget.SeekBar")(act)
+                sb.setMax(100)
+                sb.setProgress(int(self.get_setting("bubble_pct", 8)))
+                box.addView(sb)
+
+                def refresh():
+                    lab.setText("Непрозрачность фона: %d%%  (0 = полностью прозрачный)" % int(sb.getProgress()))
+                sb.setOnSeekBarChangeListener(_SeekListener(refresh))
+                refresh()
+
+                class _Click2(dynamic_proxy(jclass("android.content.DialogInterface$OnClickListener"))):
+                    def __init__(self, fn):
+                        super().__init__()
+                        self.fn = fn
+
+                    def onClick(self, d, w):
+                        try:
+                            self.fn()
+                        except Exception:
+                            _fail(traceback.format_exc())
+
+                def save():
+                    self.set_setting("bubble_pct", int(sb.getProgress()))
+                    self._toast("Сохранено. Перезайди в чат")
+                b = jclass("android.app.AlertDialog$Builder")(act)
+                b.setTitle("Прозрачность пузыря")
+                b.setView(box)
+                b.setPositiveButton("Сохранить", _Click2(save))
+                b.setNegativeButton("Отмена", None)
+                b.show()
+            except Exception:
+                _fail(traceback.format_exc())
+                self._toast("Не удалось открыть окно", error=True)
+        run_on_ui_thread(_do)
+
+    def _stroke_paint(self, dens):
+        """(halo, line): тёмная подложка шире и цветная линия сверху — рамка видна на любом фоне."""
+        P = jclass("android.graphics.Paint")
+        st = jclass("android.graphics.Paint$Style").STROKE
+        halo = getattr(self, "_halo", None)
+        line = getattr(self, "_line", None)
+        if halo is None:
+            halo = P(1)
+            halo.setStyle(st)
+            line = P(1)
+            line.setStyle(st)
+            self._halo, self._line = halo, line
+        halo.setStrokeWidth(4.0 * dens)
+        halo.setColor(0x59000000 - (1 << 32))
+        line.setStrokeWidth(2.0 * dens)
+        line.setColor(0x99FFFFFF - (1 << 32))
+        return halo, line
+
+    def _pixel_trash(self, text_size):
+        """Пиксельная мусорка 7x8 (без сглаживания), размер по высоте шрифта времени."""
+        h = max(8, int(round(text_size * 0.95 / 8.0)) * 8)
+        hx = self._trash_hex()
+        d = getattr(self, "_trash_dr", None)
+        if d is not None and getattr(self, "_trash_h", 0) == h and getattr(self, "_trash_hx", "") == hx:
+            return d
+        art = ["..###..", "#######", ".#####.", ".#.#.#.", ".#.#.#.", ".#.#.#.", ".#.#.#.", ".#####."]
+        col = (0xFF000000 | int(hx[1:], 16)) - (1 << 32)
+        px = []
+        for row in art:
+            for ch in row:
+                px.append(col if ch == "#" else 0)
+        bmp = jclass("android.graphics.Bitmap").createBitmap(
+            jarray(jint)(px), 7, 8, jclass("android.graphics.Bitmap$Config").ARGB_8888)
+        res = jclass("org.telegram.messenger.ApplicationLoader").applicationContext.getResources()
+        d = jclass("android.graphics.drawable.BitmapDrawable")(res, bmp)
+        d.setFilterBitmap(False)
+        d.setAntiAlias(False)
+        d.setBounds(0, 0, h * 7 // 8, h)
+        self._trash_dr = d
+        self._trash_h = h
+        self._trash_hx = hx
+        return d
+
+    # ----- «как в AyuGram»: удалённые в личных чатах остаются в чате -----
+    def _on_updates(self, param):
+        if not self.get_setting("enabled", True) or not self.get_setting("keep_private", True):
+            return
+        acc = _get_field(param.thisObject, "currentAccount")
+        if acc is None or int(acc) < 0:
+            return
+        acc = int(acc)
+        bound = self._account()
+        if bound is not None and acc != bound:
+            return
+        for u in _jlist(param.args[0]):
+            if u is None or str(u.getClass().getSimpleName()) != "TL_updateDeleteMessages":
+                continue
+            ids = [int(x) for x in _jlist(u.messages)]
+            keep = self._private_rows(acc, ids)
+            self._mlog("upd: удалено %d, в кэше личных %d" % (len(ids), len(keep)))
+            if not keep:
+                continue
+            lst = u.messages
+            lst.clear()
+            for m in ids:
+                if m not in keep:
+                    lst.add(jint(m))
+            self._mark_kept(acc, keep)
+
+    def _on_push_delete(self, param):
+        if not self.get_setting("enabled", True) or not self.get_setting("keep_private", True):
+            return
+        acc = _get_field(param.thisObject, "currentAccount")
+        if acc is None or int(acc) < 0:
+            return
+        acc = int(acc)
+        bound = self._account()
+        if bound is not None and acc != bound:
+            return
+        if int(param.args[2] or 0) != 0:
+            return
+        lst = param.args[1]
+        ids = [int(x) for x in _jlist(lst)]
+        keep = self._private_rows(acc, ids)
+        self._mlog("push: удалено %d, в кэше личных %d" % (len(ids), len(keep)))
+        if not keep:
+            return
+        lst.clear()
+        for m in ids:
+            if m not in keep:
+                lst.add(jint(m))
+        self._mark_kept(acc, keep)
+
+    def _private_rows(self, acc, ids):
+        """Какие из удалённых id — сообщения личных чатов, которые мы видели (есть в кэше)."""
+        if not ids:
+            return set()
+        me = 0
+        try:
+            me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
+        except Exception:
+            pass
+        ignored = self._ignored()
+        out = set()
+        with self.lock:
+            for i in range(0, len(ids), 400):
+                chunk = ids[i:i + 400]
+                rows = self.db.execute(
+                    "SELECT mid, dialog FROM msgs WHERE acc=? AND chan=0 AND dialog>0 AND mid IN (%s)"
+                    % ",".join("?" * len(chunk)), [acc] + chunk).fetchall()
+                for r in rows:
+                    if r["dialog"] == me or r["dialog"] in ignored:
+                        continue  # «Избранное» и игнорируемые чаты удаляются как обычно
+                    if (acc, r["mid"]) in self.self_deleted:
+                        continue
+                    out.add(int(r["mid"]))
+        return out
+
+    def _mark_kept(self, acc, mids):
+        now = int(time.time())
+        with self.lock:
+            for m in mids:
+                self.kept.add((acc, m))
+                self.db.execute(
+                    "INSERT OR IGNORE INTO kept(acc, mid, dialog, ts) "
+                    "SELECT acc, mid, dialog, ? FROM msgs WHERE acc=? AND chan=0 AND mid=?", (now, acc, m))
+            self.db.commit()
+        if self.get_setting("keep_forward", False):
+            self.q.put(("del", acc, 0, sorted(mids)))
+        else:
+            bm = [m for m in mids if self._buf_has(acc, 0, m)]
+            if bm:
+                self.q.put(("del", acc, 0, sorted(bm)))
+
+    def _get(self, acc, chan, mid):
+        with self.lock:
+            return self.db.execute(
+                "SELECT * FROM msgs WHERE acc=? AND chan=? AND mid=?", (acc, chan, mid)).fetchone()
+
+    def _drop(self, acc, chan, mid):
+        with self.lock:
+            self.db.execute("DELETE FROM msgs WHERE acc=? AND chan=? AND mid=?", (acc, chan, mid))
+            self.db.commit()
+
+    # ----- filters -----
+    def _kind(self, acc, dialog):
+        if dialog > 0:
+            return "private"
+        mc = jclass("org.telegram.messenger.MessagesController").getInstance(acc)
+        chat = mc.getChat(-dialog)
+        if chat is not None and getattr(chat, "broadcast", False) and not getattr(chat, "megagroup", False):
+            return "channel"
+        return "group"
+
+    def _passes(self, acc, dialog, out):
+        if not self.get_setting("enabled", True):
+            return False
+        target = self._target()
+        if not target or dialog == target:
+            return False
+        if dialog in self._ignored():
+            return False
+        if out and not self.get_setting("save_own", False):
+            return False
+        return bool(self.get_setting("kind_" + self._kind(acc, dialog), self._kind(acc, dialog) != "channel"))
+
+    # ----- events -----
+    def _on_edit(self, rec):
+        row = self._get(rec["acc"], rec["chan"], rec["mid"])
+        self._store(rec, True)
+        if row is None:
+            if rec["edit_date"] < time.time() - 120:
+                return
+            old = None
+        else:
+            old = row["text"]
+            if old == rec["text"]:
+                return
+        # история правок пишется всегда (кроме игнорируемых чатов) — её показывает пункт «История» в меню
+        if rec["dialog"] not in self._ignored() and rec["dialog"] != self._target():
+            self._record_edit(rec, old)
+        if not self.get_setting("save_edited", True):
+            return
+        if rec["dialog"] > 0 and self.get_setting("keep_private", True) and not self.get_setting("keep_forward", False):
+            return  # в личных чатах правки смотрим в самом чате
+        if not self._passes(rec["acc"], rec["dialog"], rec["out"]):
+            return
+        who = rec["sender"] or "?"
+        block = "✏️ Изменено · %s\n👤 %s · %s\n" % (_fmt_time(rec["edit_date"] or time.time()), who, _fmt_time(rec["date"]))
+        if rec["media"]:
+            block += rec["media"] + "\n"
+        block += "\nБыло:\n%s\n\nСтало:\n%s" % (old if old is not None else "(оригинал неизвестен)", rec["text"])
+        self._forward(rec["acc"], rec["dialog"], block)
+
+    def _on_delete(self, acc, chan, ids):
+        if not self.get_setting("save_deleted", True):
+            return
+        now = time.time()
+        STATE["dels"] += len(ids)
+        sent = extra = 0
+        for mid in ids:
+            ts = self.self_deleted.pop((acc, mid), None)
+            row = self._get(acc, chan, mid)
+            if row is None:
+                self._mlog("удаление #%d: нет в кэше" % mid)
+                continue
+            try:
+                has = bool(row["media_path"]) and os.path.exists(row["media_path"])
+                self._mlog("удаление #%d: тип=%s файл=%s" % (mid, row["kind"] or "-", "есть" if has else "нет"))
+            except Exception:
+                pass
+            self._drop(acc, chan, mid)
+            buf = self._buf_pop(acc, chan, mid)
+            # то, что я сам удалил, пропускаем — кроме моих сообщений при включённом «Мои сообщения»
+            if ts is not None and now - ts < 120 and not (row["out"] and self.get_setting("save_own", False)):
+                if buf:
+                    self._buf_delete_copy(acc, buf["copy_id"])
+                continue
+            if not self._passes(acc, row["dialog"], row["out"]):
+                if buf:
+                    self._buf_delete_copy(acc, buf["copy_id"])
+                continue
+            if sent >= MAX_DELETE_BATCH:
+                extra += 1
+                continue
+            block = "🗑 Удалено\n👤 %s · %s\n" % (row["sender"] or "?", _fmt_time(row["date"]))
+            if row["media"]:
+                block += row["media"] + "\n"
+            if row["text"]:
+                block += "\n" + row["text"]
+            if buf and self._buf_move(acc, row, buf, block):
+                sent += 1
+                continue
+            self._forward(acc, row["dialog"], block, row)
+            sent += 1
+        if extra:
+            last = None
+            self._toast("Удалено ещё %d сообщений (пропущено, лимит пачки)" % extra)
+        # чистим протухшие записи «я удалил сам»
+        for k in [k for k, v in self.self_deleted.items() if now - v > 300]:
+            self.self_deleted.pop(k, None)
+
+    # ----- titles / topics -----
+    def _title(self, acc, dialog):
+        try:
+            mc = jclass("org.telegram.messenger.MessagesController").getInstance(acc)
+            if dialog > 0:
+                me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
+                if dialog == me:
+                    return "Избранное"
+                u = mc.getUser(dialog)
+                if u is None:
+                    return str(dialog)
+                UO = jclass("org.telegram.messenger.UserObject")
+                name = str(UO.getUserName(u)).strip()
+                un = None
+                try:
+                    un = UO.getPublicUsername(u)
+                except Exception:
+                    un = getattr(u, "username", None)
+                if un:
+                    name += " (@%s)" % un
+                return name or str(dialog)
+            ch = mc.getChat(-dialog)
+            return (str(ch.title) if ch is not None else "").strip() or str(dialog)
+        except Exception:
+            return str(dialog)
+
+    def _call(self, acc, req, timeout=25):
+        ev = threading.Event()
+        box = {}
+
+        def cb(resp, err):
+            box["r"], box["e"] = resp, err
+            ev.set()
+
+        jclass("org.telegram.tgnet.ConnectionsManager").getInstance(acc).sendRequest(req, _Delegate(cb))
+        ev.wait(timeout)
+        return box.get("r"), box.get("e")
+
+    def _err_text(self, err):
+        try:
+            return str(err.text) if err is not None else None
+        except Exception:
+            return "ERROR"
+
+    def _process(self, acc, resp):
+        try:
+            jclass("org.telegram.messenger.MessagesController").getInstance(acc).processUpdates(resp, False)
+        except Exception:
+            pass
+
+    def _with_flood(self, acc, make_req):
+        resp, err = self._call(acc, make_req())
+        t = self._err_text(err)
+        if t and t.startswith("FLOOD_WAIT_"):
+            try:
+                time.sleep(min(int(t.split("_")[-1]), 60) + 1)
+            except Exception:
+                time.sleep(5)
+            resp, err = self._call(acc, make_req())
+            t = self._err_text(err)
+        return resp, t
+
+    @staticmethod
+    def _topic_id_from(resp):
+        ups = getattr(resp, "updates", None)
+        if ups is None:
+            return 0
+        ids = []
+        for u in _jlist(ups):
+            m = getattr(u, "message", None)
+            if m is None:
+                continue
+            act = getattr(m, "action", None)
+            if act is not None and "TopicCreate" in str(act.getClass().getSimpleName()):
+                return int(m.id)
+            ids.append(int(m.id))
+        return min(ids) if ids else 0
+
+    def _ensure_chat(self, acc, target):
+        """Группа назначения должна быть загружена в MessagesController, иначе getInputPeer
+        строит peer обычного чата вместо канала и сервер отвечает CHAT_ID_INVALID."""
+        mc = jclass("org.telegram.messenger.MessagesController").getInstance(acc)
+        chat = mc.getChat(int(-target))
+        if chat is None:
+            try:
+                chat = jclass("org.telegram.messenger.MessagesStorage").getInstance(acc).getChatSync(int(-target))
+                if chat is not None:
+                    mc.putChat(chat, True)
+            except Exception:
+                _fail(traceback.format_exc())
+        if chat is not None:
+            try:
+                h = str(int(chat.access_hash))
+                if getattr(self, "_hash_cache", None) != h:
+                    self._hash_cache = h
+                    self.set_setting("target_hash", h)  # запасной вариант, если группы нет в памяти
+            except Exception:
+                pass
+        return chat
+
+    def _input_peer(self, acc, target):
+        chat = self._ensure_chat(acc, target)
+        mc = jclass("org.telegram.messenger.MessagesController").getInstance(acc)
+        if chat is None:
+            h = str(self.get_setting("target_hash", "")).strip()
+            if h:
+                p = jclass("org.telegram.tgnet.TLRPC$TL_inputPeerChannel")()
+                p.channel_id = int(-target)
+                p.access_hash = int(h)
+                return p
+        return mc.getInputPeer(int(target))
+
+    def _input_channel(self, acc, target):
+        # в слое 232 методы тем принимают InputPeer, а не InputChannel
+        return self._input_peer(acc, target)
+
+    def _ensure_topic(self, acc, dialog, target):
+        title = self._title(acc, dialog)[:128]
+        with self.lock:
+            row = self.db.execute(
+                "SELECT topic, title FROM topics WHERE acc=? AND dialog=? AND target=?",
+                (acc, dialog, target)).fetchone()
+        if row:
+            if row["title"] != title:
+                self._rename_topic(acc, dialog, target, row["topic"], title)
+            return int(row["topic"])
+
+        chat = self._ensure_chat(acc, target)
+        if chat is None or not getattr(chat, "forum", False):
+            self._warn("Deleted Saver: в группе назначения не включены темы")
+            return None
+        chan = self._input_channel(acc, target)
+
+        # уже есть тема с таким названием (например, создана раньше) — используем её
+        if self.get_setting("reuse_topics", True):
+            found = self._find_topic(acc, target, title)
+            if found:
+                with self.lock:
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO topics VALUES(?,?,?,?,?)", (acc, dialog, target, found, title))
+                    self.db.commit()
+                return found
+
+        def make():
+            r = _tl("TL_messages_createForumTopic")()
+            r.peer = chan
+            r.title = title
+            r.random_id = random.getrandbits(62)
+            return r
+
+        resp, err = self._with_flood(acc, make)
+        if err or resp is None:
+            STATE["last_error"] = "createTopic: %s" % (err or "нет ответа (таймаут)")
+            _log("createForumTopic error: %s" % err)
+            self._warn("Deleted Saver: не удалось создать тему (%s)" % err)
+            return None
+        self._process(acc, resp)
+        topic = self._topic_id_from(resp)
+        if not topic:
+            STATE["last_error"] = "createTopic: id темы не найден в ответе"
+            _log("createForumTopic: topic id not found in response")
+            return None
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO topics VALUES(?,?,?,?,?)", (acc, dialog, target, topic, title))
+            self.db.commit()
+        return topic
+
+    def _forget_topic(self, acc, dialog, target):
+        with self.lock:
+            self.db.execute("DELETE FROM topics WHERE acc=? AND dialog=? AND target=?", (acc, dialog, target))
+            self.db.commit()
+
+    def _topic_alive(self, acc, target, topic):
+        """Тема ещё существует? Если её удалили, сообщения молча уходят в General."""
+        key = (acc, target, topic)
+        now = time.time()
+        if now - self._alive_ts.get(key, 0) < 15:
+            return True
+        try:
+            peer = self._input_channel(acc, target)
+
+            def make():
+                r = _tl("TL_messages_getForumTopicsByID")()
+                r.peer = peer
+                lst = jclass("java.util.ArrayList")()
+                lst.add(jclass("java.lang.Integer")(int(topic)))
+                r.topics = lst
+                return r
+
+            resp, err = self._with_flood(acc, make)
+            if err or resp is None:
+                return True  # не знаем — не мешаем отправке
+            for t in _jlist(getattr(resp, "topics", None)):
+                if int(t.id) == int(topic):
+                    if "Deleted" in str(t.getClass().getSimpleName()):
+                        return False
+                    self._alive_ts[key] = now
+                    return True
+            return False
+        except Exception:
+            _fail(traceback.format_exc())
+            return True
+
+    def _find_topic(self, acc, target, title):
+        """Ищет в группе существующую тему с точно таким названием. 0 — не нашли."""
+        try:
+            chan = self._input_channel(acc, target)
+
+            def make():
+                r = _tl("TL_messages_getForumTopics")()
+                r.peer = chan
+                r.q = title
+                r.offset_date = 0
+                r.offset_id = 0
+                r.offset_topic = 0
+                r.limit = 100
+                return r
+
+            resp, err = self._with_flood(acc, make)
+            if err or resp is None:
+                _log("getForumTopics error: %s" % err)
+                return 0
+            want = title.strip().casefold()
+            for t in _jlist(getattr(resp, "topics", None)):
+                tt = getattr(t, "title", None)
+                if tt is not None and str(tt).strip().casefold() == want:
+                    return int(t.id)
+        except Exception:
+            _fail(traceback.format_exc())
+        return 0
+
+    def _rename_topic(self, acc, dialog, target, topic, title):
+        chan = self._input_channel(acc, target)
+
+        def make():
+            r = _tl("TL_messages_editForumTopic")()
+            r.peer = chan
+            r.topic_id = int(topic)
+            r.title = title
+            r.flags |= 1
+            return r
+
+        resp, err = self._with_flood(acc, make)
+        if err and "NOT_MODIFIED" not in err:
+            _log("editForumTopic error: %s" % err)
+            return
+        if resp is not None:
+            self._process(acc, resp)
+        with self.lock:
+            self.db.execute(
+                "UPDATE topics SET title=? WHERE acc=? AND dialog=? AND target=?", (title, acc, dialog, target))
+            self.db.commit()
+
+    def _rename_scan(self, acc):
+        if time.time() - self._rename_ts < 3:
+            return
+        self._rename_ts = time.time()
+        target = self._target()
+        if not target:
+            return
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT acc, dialog, topic, title FROM topics WHERE target=?" + (" AND acc=?" if acc is not None else ""),
+                (target, acc) if acc is not None else (target,)).fetchall()
+        for r in rows:
+            cur = self._title(r["acc"], r["dialog"])[:128]
+            if cur and cur != r["title"]:
+                self._rename_topic(r["acc"], r["dialog"], target, r["topic"], cur)
+
+    # ----- sending -----
+    def _send(self, acc, target, topic, text):
+        peer = self._input_peer(acc, target)
+
+        def make():
+            r = _tl("TL_messages_sendMessage")()
+            r.peer = peer
+            r.message = text
+            r.random_id = random.getrandbits(62)
+            r.no_webpage = True
+            rt = _tl("TL_inputReplyToMessage")()
+            rt.reply_to_msg_id = int(topic)
+            rt.top_msg_id = int(topic)
+            rt.flags |= 1
+            r.reply_to = rt
+            r.flags |= 1
+            return r
+
+        resp, err = self._with_flood(acc, make)
+        if resp is not None and not err:
+            STATE["sent"] += 1
+            STATE["last_error"] = ""
+            self._process(acc, resp)
+        elif err:
+            STATE["last_error"] = "send: %s" % err
+        elif resp is None:
+            STATE["last_error"] = "send: нет ответа (таймаут)"
+            err = "TIMEOUT"
+        return err
+
+    # ───────────── медиа ─────────────
+    def _media_worker(self):
+        while True:
+            try:
+                job = self.mq.get(timeout=30)
+            except queue.Empty:
+                job = False
+            if job is None:
+                break
+            try:
+                if job:
+                    # каждое скачивание — в своём потоке (до 3 одновременно), чтобы зависший файл не держал очередь
+                    self.msem.acquire()
+                    threading.Thread(target=self._fetch_wrap, args=(job,), daemon=True).start()
+                self._media_sweep()
+            except Exception:
+                _fail(traceback.format_exc())
+
+    def _fetch_wrap(self, job):
+        try:
+            self._fetch_media(job[0], job[1])
+        except Exception:
+            _fail(traceback.format_exc())
+            self._mlog("ОШИБКА: " + STATE["last_error"])
+        finally:
+            self.msem.release()
+
+    def _mlog(self, text):
+        self.mlog.append("%s %s" % (time.strftime("%H:%M:%S"), text))
+
+    def _media_wanted(self, rec):
+        k = rec.get("kind")
+        if not k or not self.get_setting("save_media", True):
+            STATE["media_skip"] = "медиа выключено в настройках"
+            return False
+        if not self.get_setting("media_" + k, k in ("photo", "voice", "round")):
+            STATE["media_skip"] = "тип «%s» выключен" % k
+            return False
+        if rec.get("size", 0) > MEDIA_MAX_MB * 1048576:
+            STATE["media_skip"] = "больше %d МБ" % MEDIA_MAX_MB
+            return False
+        ok = self._passes(rec["acc"], rec["dialog"], rec["out"])
+        if not ok:
+            if rec["out"] and not self.get_setting("save_own", False):
+                STATE["media_skip"] = "моё сообщение (включи «Мои сообщения»)"
+            else:
+                STATE["media_skip"] = "чат не проходит фильтры (тип чата / игнор / группа назначения)"
+        return ok
+
+    def _start_download(self, fl, mo, kind):
+        if kind == "photo":
+            FL = jclass("org.telegram.messenger.FileLoader")
+            AU = jclass("org.telegram.messenger.AndroidUtilities")
+            photo = mo.messageOwner.media.photo
+            size = FL.getClosestPhotoSizeWithSize(photo.sizes, AU.getPhotoSize())
+            loc = jclass("org.telegram.messenger.ImageLocation").getForPhoto(size, photo)
+            fl.loadFile(loc, mo, "jpg", 1, 0)
+        else:
+            fl.loadFile(mo.getDocument(), mo, 1, 0)
+
+    def _fetch_media(self, rec, mo):
+        """Скачивает файл сообщения и кладёт копию в свою папку (на случай, если Telegram сотрёт его при удалении)."""
+        tag_id = "%s #%s" % (rec["kind"], rec["mid"])
+        if not self._media_wanted(rec):
+            self._mlog("пропуск %s: %s" % (tag_id, STATE["media_skip"]))
+            return
+        self._mlog("старт %s%s" % (tag_id, " (моё)" if rec["out"] else ""))
+        t0 = time.time()
+        acc, kind = rec["acc"], rec["kind"]
+        fl = jclass("org.telegram.messenger.FileLoader").getInstance(acc)
+        msg = mo.messageOwner
+
+        expected = 0
+        try:
+            if kind != "photo":
+                expected = int(mo.getDocument().size or 0)
+        except Exception:
+            expected = 0
+
+        def ready():
+            # у своих исходящих файл лежит по attachPath, у чужих — в кэше Telegram;
+            # файл считается готовым только когда его размер равен размеру в Telegram (иначе видео будет битым)
+            try:
+                ap = str(msg.attachPath or "")
+                if ap and os.path.isfile(ap) and os.path.getsize(ap) > 0:
+                    return ap
+            except Exception:
+                pass
+            f = fl.getPathToMessage(msg)
+            if f is not None and f.exists() and f.length() > 0:
+                if expected and int(f.length()) < expected:
+                    return None
+                return str(f.getAbsolutePath())
+            return None
+
+        src = ready()
+        if src is None:
+            if not rec["out"]:
+                self._start_download(fl, mo, kind)
+            end = time.time() + (MEDIA_WAIT if not rec["out"] else 20)
+            while src is None and time.time() < end:
+                time.sleep(0.8)
+                src = ready()
+        if src is None:
+            STATE["media_fail"] += 1
+            STATE["last_error"] = "media: не скачалось (%s, id %s)" % (kind, rec["mid"])
+            self._mlog("НЕ скачалось за %d с: %s" % (time.time() - t0, tag_id))
+            return
+        ext = os.path.splitext(src)[1] or {
+            "photo": ".jpg", "voice": ".ogg", "round": ".mp4", "video": ".mp4"}.get(kind, "")
+        tag = "%d_%d_%d_%d" % (acc, rec["chan"], rec["mid"], int(time.time()))
+        dst = os.path.join(self.media_dir, tag + ext)
+        shutil.copyfile(src, dst)
+        if os.path.getsize(dst) != os.path.getsize(src):
+            os.remove(dst)
+            STATE["media_fail"] += 1
+            STATE["last_error"] = "media: копия неполная (%s, id %s)" % (kind, rec["mid"])
+            self._mlog("копия не совпала по размеру: %s" % tag_id)
+            return
+        # к этому моменту моё сообщение могло получить настоящий id
+        mid = self.rekeyed.get((acc, rec["chan"], rec["mid"]), rec["mid"])
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE msgs SET media_path=? WHERE acc=? AND chan=? AND mid=?", (dst, acc, rec["chan"], mid))
+            self.db.commit()
+        if cur.rowcount == 0:
+            time.sleep(2)  # rekey мог не успеть — пробуем ещё раз
+            mid = self.rekeyed.get((acc, rec["chan"], rec["mid"]), rec["mid"])
+            with self.lock:
+                self.db.execute(
+                    "UPDATE msgs SET media_path=? WHERE acc=? AND chan=? AND mid=?", (dst, acc, rec["chan"], mid))
+                self.db.commit()
+        STATE["media_ok"] += 1
+        self._mlog("готово %s: %d КБ за %.1f с" % (tag_id, os.path.getsize(dst) // 1024, time.time() - t0))
+
+    def _schedule_delete(self, path, size):
+        # файл нужен, пока Telegram его загружает; стираем с запасом
+        delay = min(1800, 240 + (size / 1048576.0) * 30)
+        with self.lock:
+            self.to_delete.append((path, time.time() + delay))
+
+    def _media_sweep(self):
+        now = time.time()
+        with self.lock:
+            due = [p for p, t in self.to_delete if now >= t]
+            self.to_delete = [(p, t) for p, t in self.to_delete if now < t]
+        for p in due:
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+        if now - self._sweep_ts < 600:
+            return
+        self._sweep_ts = now
+        try:
+            self._buf_sweep()
+        except Exception:
+            _fail(traceback.format_exc())
+        files = []
+        for n in os.listdir(self.media_dir):
+            p = os.path.join(self.media_dir, n)
+            try:
+                st = os.stat(p)
+                files.append((st.st_mtime, st.st_size, p))
+            except Exception:
+                pass
+        files.sort()
+        total = sum(f[1] for f in files)
+        for mtime, size, p in files:
+            if now - mtime > MEDIA_TTL or total > MEDIA_CAP_MB * 1048576:
+                try:
+                    os.remove(p)
+                    total -= size
+                except Exception:
+                    pass
+            else:
+                break
+
+    def _topic_root(self, acc, target, topic):
+        """MessageObject корня темы — Telegram строит его так же (TL_message + TopicCreate)."""
+        mc = jclass("org.telegram.messenger.MessagesController").getInstance(acc)
+        m = jclass("org.telegram.tgnet.TLRPC$TL_message")()
+        m.message = ""
+        m.id = int(topic)
+        m.peer_id = mc.getPeer(int(target))
+        m.action = jclass("org.telegram.tgnet.TLRPC$TL_messageActionTopicCreate")()
+        m.date = int(time.time())
+        m.dialog_id = int(target)
+        mo = jclass("org.telegram.messenger.MessageObject")(int(acc), m, False, False)
+        # без этого флага Telegram не ставит forum_topic в reply_to, и сообщение попадает в General
+        mo.isTopicMainMessage = True
+        return mo
+
+    def _load_doc(self, row):
+        blob = row["doc"]
+        if not blob:
+            return None
+        SD = jclass("org.telegram.tgnet.SerializedData")
+        sd = SD(jarray(jbyte)(bytes(blob)))
+        doc = jclass("org.telegram.tgnet.TLRPC$Document").TLdeserialize(sd, sd.readInt32(False), False)
+        # обнуляем серверные идентификаторы — Telegram загрузит файл заново из path
+        doc.id = 0
+        doc.access_hash = 0
+        doc.dc_id = 0
+        doc.file_reference = jarray(jbyte)([])
+        doc.date = int(time.time())
+        doc.thumbs = jclass("java.util.ArrayList")()
+        try:
+            doc.video_thumbs = jclass("java.util.ArrayList")()
+        except Exception:
+            pass
+        return doc
+
+    def _send_media(self, acc, target, topic, row, caption):
+        path, kind = row["media_path"], row["kind"]
+        root = self._topic_root(acc, target, topic)
+        ev = threading.Event()
+        box = {}
+
+        def ui():
+            try:
+                SMH = jclass("org.telegram.messenger.SendMessagesHelper")
+                if kind == "photo":
+                    AI = jclass("org.telegram.messenger.AccountInstance").getInstance(int(acc))
+                    SMH.prepareSendingPhoto(AI, path, None, int(target), root, root, None, caption,
+                                            None, None, None, 0, None, True, 0, 0, None)
+                else:
+                    doc = self._load_doc(row)
+                    if doc is None:
+                        box["e"] = "нет данных документа"
+                        return
+                    p = jclass("org.telegram.messenger.SendMessagesHelper$SendMessageParams")()
+                    p.peer = int(target)
+                    p.document = doc
+                    p.path = path
+                    p.caption = caption
+                    p.replyToMsg = root
+                    p.replyToTopMsg = root
+                    # p.notify в Python перекрывается методом Object.notify() — ставим поле через рефлексию
+                    p.getClass().getField("notify").setBoolean(p, True)
+                    SMH.getInstance(int(acc)).sendMessage(p)
+            except Exception:
+                box["e"] = traceback.format_exc()
+            finally:
+                ev.set()
+
+        run_on_ui_thread(ui)
+        ev.wait(30)
+        if "e" in box:
+            _fail(box["e"])
+            STATE["last_error"] = "media send: " + str(box["e"]).strip().splitlines()[-1][:200]
+            return "MEDIA_ERROR"
+        return None
+
+    def _forward(self, acc, dialog, text, row=None):
+        target = self._target()
+        if not target:
+            return
+        self._ensure_chat(acc, target)
+        path = None
+        if row is not None:
+            try:
+                if row["media_path"] and os.path.exists(row["media_path"]):
+                    path = row["media_path"]
+            except Exception:
+                path = None
+        for _attempt in range(2):
+            topic = self._ensure_topic(acc, dialog, target)
+            if not topic:
+                return
+            if not self._topic_alive(acc, target, topic):
+                _log("topic %s deleted, recreating" % topic)
+                self._forget_topic(acc, dialog, target)
+                topic = self._ensure_topic(acc, dialog, target)
+                if not topic:
+                    return
+            retry = False
+            rest = text
+            if path:
+                try:
+                    is_round = row["kind"] == "round"
+                except Exception:
+                    is_round = False
+                if is_round:
+                    # у кружков не бывает подписи — заголовок идёт отдельным сообщением перед файлом
+                    for chunk in _chunks(text):
+                        if self._send(acc, target, topic, chunk):
+                            break
+                    cap = ""
+                    rest = ""
+                else:
+                    cap = text if len(text) <= 1000 else text[:997] + "…"
+                merr = self._send_media(acc, target, topic, row, cap)
+                if not merr:
+                    STATE["media_sent"] += 1
+                    try:
+                        self._schedule_delete(path, os.path.getsize(path))
+                    except Exception:
+                        pass
+                    if not is_round:
+                        rest = "" if len(text) <= 1000 else text
+                    path = None
+                # при ошибке — отправим хотя бы текст
+            for chunk in (_chunks(rest) if rest else []):
+                err = self._send(acc, target, topic, chunk)
+                if err:
+                    _log("send error: %s" % err)
+                    if "TOPIC" in err:  # тему удалили — пересоздаём
+                        with self.lock:
+                            self.db.execute(
+                                "DELETE FROM topics WHERE acc=? AND dialog=? AND target=?", (acc, dialog, target))
+                            self.db.commit()
+                        retry = True
+                    else:
+                        self._warn("Deleted Saver: ошибка отправки (%s)" % err)
+                    break
+            if not retry:
+                return
