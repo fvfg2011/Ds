@@ -44,7 +44,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.6.7"
+__version__ = "1.6.8"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -556,6 +556,7 @@ class DeletedSaverPlugin(BasePlugin):
             _fail(traceback.format_exc())
         self._add_history_item()
         _log("loaded")
+        self._mlog("— плагин запущен, версия %s —" % __version__)
 
     def on_plugin_unload(self):
         try:
@@ -1121,7 +1122,13 @@ class DeletedSaverPlugin(BasePlugin):
             self._toast("Собираю дамп классов, подожди несколько секунд…")
             self.q.put(("dump", acc))
         elif cmd in ("media", "log"):
-            self._dialog("Журнал событий", "\n".join(self.mlog) or "пусто: медиа-событий не было")
+            lines = []
+            try:
+                with open(self._log_path(), "r", encoding="utf-8") as f:
+                    lines = [x.rstrip("\n") for x in f.readlines()[-40:]]
+            except Exception:
+                lines = list(self.mlog)
+            self._dialog("Журнал событий (переживает перезапуск)", "\n".join(lines) or "пусто: событий не было")
         elif cmd == "classes":
             self._toast("Ищу TL-классы…")
             self.q.put(("classes",))
@@ -2414,8 +2421,24 @@ class DeletedSaverPlugin(BasePlugin):
         finally:
             self.msem.release()
 
+    def _log_path(self):
+        base = jclass("org.telegram.messenger.ApplicationLoader").applicationContext.getFilesDir().getAbsolutePath()
+        return os.path.join(str(base), "deleted_saver_events.log")
+
     def _mlog(self, text):
-        self.mlog.append("%s %s" % (time.strftime("%H:%M:%S"), text))
+        line = "%s %s" % (time.strftime("%d.%m %H:%M:%S"), text)
+        self.mlog.append(line)
+        try:
+            path = self._log_path()
+            if os.path.exists(path) and os.path.getsize(path) > 120000:
+                with open(path, "r", encoding="utf-8") as f:
+                    tail = f.readlines()[-300:]
+                with open(path, "w", encoding="utf-8") as f:
+                    f.writelines(tail)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
 
     def _media_wanted(self, rec):
         k = rec.get("kind")
