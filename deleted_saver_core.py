@@ -44,7 +44,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.6.6"
+__version__ = "1.6.7"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -225,6 +225,18 @@ def _fmt_time(ts):
 
 
 RequestDelegate = jclass("org.telegram.tgnet.RequestDelegate")
+
+
+class _Run(dynamic_proxy(jclass("java.lang.Runnable"))):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self):
+        try:
+            self.fn()
+        except BaseException:
+            _fail(traceback.format_exc())
 
 
 class _SeekListener(dynamic_proxy(jclass("android.widget.SeekBar$OnSeekBarChangeListener"))):
@@ -518,6 +530,7 @@ class DeletedSaverPlugin(BasePlugin):
         self.buf_temp = {}        # временный id копии -> (acc, chan, mid)
         self.buf_mo = {}          # (acc, chan, mid) -> MessageObject копии в General
         self.buf_own = {}         # временный id моего сообщения -> dialog (ждём настоящий id)
+        self._extra = {}          # (acc, mid) -> dialog для сохранённых, которых не было в кэше плагина
         self.lock = threading.Lock()
         self._warn_ts = 0
         self._alive_ts = {}
@@ -1842,6 +1855,36 @@ class DeletedSaverPlugin(BasePlugin):
                 lst.add(jint(m))
         self._mark_kept(acc, keep)
 
+    def _tg_private(self, acc, ids):
+        """Какие из id лежат в собственной базе Telegram как сообщения личных чатов: {mid: dialog}.
+        Нужно для сообщений, которые плагин не успел закэшировать (пришли, пока чат/приложение не были открыты)."""
+        out = {}
+        if not ids:
+            return out
+        try:
+            MS = jclass("org.telegram.messenger.MessagesStorage").getInstance(acc)
+            ev = threading.Event()
+
+            def work():
+                try:
+                    for i in range(0, len(ids), 300):
+                        chunk = ids[i:i + 300]
+                        cur = MS.getDatabase().queryFinalized(
+                            "SELECT mid, uid FROM messages_v2 WHERE mid IN(%s) AND is_channel = 0 AND uid > 0"
+                            % ",".join(str(int(x)) for x in chunk))
+                        try:
+                            while cur.next():
+                                out[int(cur.intValue(0))] = int(cur.longValue(1))
+                        finally:
+                            cur.dispose()
+                finally:
+                    ev.set()
+            MS.getStorageQueue().postRunnable(_Run(work))
+            ev.wait(3)
+        except Exception:
+            _fail(traceback.format_exc())
+        return out
+
     def _private_rows(self, acc, ids):
         """Какие из удалённых id — сообщения личных чатов, которые мы видели (есть в кэше)."""
         if not ids:
@@ -1865,6 +1908,19 @@ class DeletedSaverPlugin(BasePlugin):
                     if (acc, r["mid"]) in self.self_deleted:
                         continue
                     out.add(int(r["mid"]))
+        # то, чего нет в кэше плагина, ищем в базе самого Telegram
+        known = set(out)
+        rest = [m for m in ids if m not in known and (acc, m) not in self.self_deleted]
+        extra = 0
+        if rest:
+            for m, d in self._tg_private(acc, rest).items():
+                if d == me or d in ignored:
+                    continue
+                self._extra[(acc, m)] = d
+                out.add(m)
+                extra += 1
+        if extra:
+            self._mlog("из базы Telegram (нет в кэше плагина): %d" % extra)
         return out
 
     def _mark_kept(self, acc, mids):
@@ -1875,6 +1931,9 @@ class DeletedSaverPlugin(BasePlugin):
                 self.db.execute(
                     "INSERT OR IGNORE INTO kept(acc, mid, dialog, ts) "
                     "SELECT acc, mid, dialog, ? FROM msgs WHERE acc=? AND chan=0 AND mid=?", (now, acc, m))
+                if (acc, m) in self._extra:
+                    self.db.execute("INSERT OR IGNORE INTO kept(acc, mid, dialog, ts) VALUES(?,?,?,?)",
+                                    (acc, m, self._extra.pop((acc, m)), now))
             self.db.commit()
         if self.get_setting("keep_forward", False):
             self.q.put(("del", acc, 0, sorted(mids)))
