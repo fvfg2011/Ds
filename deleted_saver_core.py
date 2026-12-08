@@ -44,7 +44,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.6.4"
+__version__ = "1.6.6"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -304,6 +304,26 @@ class _UpdatesHook(MethodHook):
             self.p._on_updates(param)
         except Exception:
             _fail(traceback.format_exc())
+
+
+class _ErrHook(MethodHook):
+    """AlertsCreator.processError(acc, error, fragment, request, ...): пишем в журнал ошибки отправки/пересылки."""
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            err = param.args[1]
+            req = param.args[3]
+            rn = str(req.getClass().getSimpleName()) if req is not None else "?"
+            if any(x in rn for x in ("orward", "sendMessage", "sendMedia", "sendMultiMedia", "ForumTopic")):
+                txt = str(getattr(err, "text", "") or "")
+                self.p._mlog("ОШИБКА Telegram: %s (%s)" % (txt[:60], rn[:40]))
+                STATE["last_error"] = "tg: %s (%s)" % (txt[:60], rn[:40])
+        except Exception:
+            pass
 
 
 class _PushDelHook(MethodHook):
@@ -615,6 +635,13 @@ class DeletedSaverPlugin(BasePlugin):
                     self.hook_method(m, _PushDelHook(self))
                     bp += 1
             STATE["hooks_push"] = bp
+            try:
+                ac = _class("org.telegram.ui.Components.AlertsCreator")
+                for m in ac.getDeclaredMethods():
+                    if str(m.getName()) == "processError" and len(m.getParameterTypes()) == 5:
+                        self.hook_method(m, _ErrHook(self))
+            except Exception:
+                _fail(traceback.format_exc())
         except Exception:
             _fail(traceback.format_exc())
         try:
@@ -1119,10 +1146,12 @@ class DeletedSaverPlugin(BasePlugin):
                 if rec and rec["dialog"] != tgt:  # свои пересылки в группе назначения не кэшируем
                     self.q.put(("new", rec))
                     if rec["kind"] in BUFFER_KINDS and self._is_buf_chat(acc, rec["dialog"]):
-                        if rec["out"]:
+                        if rec["out"] and int(rec["mid"]) < 0:
                             # моё сообщение ещё не отправлено (временный id): пересылаем после messageReceivedByServer
                             self.buf_own[int(rec["mid"])] = int(rec["dialog"])
+                            self._mlog("буфер: жду отправки моего %s (врем. #%s)" % (rec["kind"], rec["mid"]))
                         else:
+                            self._mlog("буфер: %s #%s сразу" % (rec["kind"], rec["mid"]))
                             threading.Thread(target=self._buf_forward, args=(acc, rec, mo), daemon=True).start()
         elif nid == self.ID_LOAD and n >= 3 and arr[2] is not None and hasattr(arr[2], "size"):
             for mo in _jlist(arr[2]):
@@ -1914,7 +1943,26 @@ class DeletedSaverPlugin(BasePlugin):
         block += "\nБыло:\n%s\n\nСтало:\n%s" % (old if old is not None else "(оригинал неизвестен)", rec["text"])
         self._forward(rec["acc"], rec["dialog"], block)
 
+    def _buf_copies_gone(self, acc, ids):
+        """Копию в General стёрли руками — забываем её, при удалении оригинала сработает обычный путь (из файла)."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT chan, mid FROM buf WHERE acc=? AND copy_id IN (%s)" % ",".join("?" * len(ids)),
+                [acc] + list(ids)).fetchall()
+            if rows:
+                self.db.execute("DELETE FROM buf WHERE acc=? AND copy_id IN (%s)" % ",".join("?" * len(ids)),
+                                [acc] + list(ids))
+                self.db.commit()
+        for r in rows:
+            self.buf_mo.pop((acc, r["chan"], r["mid"]), None)
+        if rows:
+            self._mlog("буфер: копию в General стёрли (%d) — перенос будет из файла" % len(rows))
+
     def _on_delete(self, acc, chan, ids):
+        tgt = self._target()
+        if tgt and chan and int(chan) == -int(tgt):
+            self._buf_copies_gone(acc, ids)
+            return
         if not self.get_setting("save_deleted", True):
             return
         now = time.time()
