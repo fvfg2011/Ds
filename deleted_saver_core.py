@@ -44,7 +44,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.6.3"
+__version__ = "1.6.4"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -497,6 +497,7 @@ class DeletedSaverPlugin(BasePlugin):
         self.buf_wait = None      # (acc, chan, mid, ts): ждём временную копию пересылки
         self.buf_temp = {}        # временный id копии -> (acc, chan, mid)
         self.buf_mo = {}          # (acc, chan, mid) -> MessageObject копии в General
+        self.buf_own = {}         # временный id моего сообщения -> dialog (ждём настоящий id)
         self.lock = threading.Lock()
         self._warn_ts = 0
         self._alive_ts = {}
@@ -1117,8 +1118,12 @@ class DeletedSaverPlugin(BasePlugin):
                 rec = self._extract(acc, mo, True)
                 if rec and rec["dialog"] != tgt:  # свои пересылки в группе назначения не кэшируем
                     self.q.put(("new", rec))
-                    if rec["kind"] in BUFFER_KINDS and not rec["out"] and self._is_buf_chat(acc, rec["dialog"]):
-                        threading.Thread(target=self._buf_forward, args=(acc, rec, mo), daemon=True).start()
+                    if rec["kind"] in BUFFER_KINDS and self._is_buf_chat(acc, rec["dialog"]):
+                        if rec["out"]:
+                            # моё сообщение ещё не отправлено (временный id): пересылаем после messageReceivedByServer
+                            self.buf_own[int(rec["mid"])] = int(rec["dialog"])
+                        else:
+                            threading.Thread(target=self._buf_forward, args=(acc, rec, mo), daemon=True).start()
         elif nid == self.ID_LOAD and n >= 3 and arr[2] is not None and hasattr(arr[2], "size"):
             for mo in _jlist(arr[2]):
                 rec = self._extract(acc, mo)
@@ -1147,6 +1152,8 @@ class DeletedSaverPlugin(BasePlugin):
             self.q.put(("rekey", acc, chan, int(arr[0]), int(arr[1])))
             if int(arr[0]) in self.buf_temp:
                 self.q.put(("bufrecv", acc, int(arr[0]), int(arr[1]), arr[2]))
+            if int(arr[0]) in self.buf_own:
+                self.q.put(("bufown", acc, self.buf_own.pop(int(arr[0])), arr[2]))
         elif nid == self.ID_IFACE and n >= 1:
             try:
                 if int(arr[0]) & self.NAME_MASK:
@@ -1362,6 +1369,22 @@ class DeletedSaverPlugin(BasePlugin):
             self.db.commit()
         self._mlog("буфер: копия #%d сохранена для #%d" % (new, mid))
 
+    def _buf_own_sent(self, acc, dialog, msg):
+        try:
+            if msg is None:
+                return
+            try:
+                if not int(msg.dialog_id):
+                    msg.dialog_id = int(dialog)
+            except Exception:
+                pass
+            mo = jclass("org.telegram.messenger.MessageObject")(int(acc), msg, False, False)
+            rec = self._extract(acc, mo, True)
+            if rec and rec["kind"] in BUFFER_KINDS:
+                threading.Thread(target=self._buf_forward, args=(acc, rec, mo), daemon=True).start()
+        except Exception:
+            _fail(traceback.format_exc())
+
     def _buf_has(self, acc, chan, mid):
         with self.lock:
             return self.db.execute("SELECT 1 FROM buf WHERE acc=? AND chan=? AND mid=?", (acc, chan, mid)).fetchone() is not None
@@ -1441,6 +1464,10 @@ class DeletedSaverPlugin(BasePlugin):
                 k = job[0]
                 if k == "rekey":
                     self._rekey(job[1], job[2], job[3], job[4])
+                elif k == "bufrecv":
+                    self._buf_recv(job[1], job[2], job[3], job[4])
+                elif k == "bufown":
+                    self._buf_own_sent(job[1], job[2], job[3])
                 elif k == "new":
                     self._store(job[1], True)
                     if job[1].get("mo") is not None:
@@ -1907,11 +1934,12 @@ class DeletedSaverPlugin(BasePlugin):
             self._drop(acc, chan, mid)
             buf = self._buf_pop(acc, chan, mid)
             # то, что я сам удалил, пропускаем — кроме моих сообщений при включённом «Мои сообщения»
-            if ts is not None and now - ts < 120 and not (row["out"] and self.get_setting("save_own", False)):
+            if ts is not None and now - ts < 120 and not (row["out"] and (buf or self.get_setting("save_own", False))):
                 if buf:
                     self._buf_delete_copy(acc, buf["copy_id"])
                 continue
-            if not self._passes(acc, row["dialog"], row["out"]):
+            if not (self._passes(acc, row["dialog"], row["out"])
+                    or (buf and self._passes(acc, row["dialog"], 0))):
                 if buf:
                     self._buf_delete_copy(acc, buf["copy_id"])
                 continue
@@ -1936,16 +1964,26 @@ class DeletedSaverPlugin(BasePlugin):
             self.self_deleted.pop(k, None)
 
     # ----- titles / topics -----
-    def _title(self, acc, dialog):
+    def _title(self, acc, dialog, strict=False):
+        """Название чата. strict=True: если чат ещё не загружен — None (а не id), чтобы не переименовывать темы в id."""
+        miss = None if strict else str(dialog)
         try:
             mc = jclass("org.telegram.messenger.MessagesController").getInstance(acc)
+            MS = jclass("org.telegram.messenger.MessagesStorage").getInstance(acc)
             if dialog > 0:
                 me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
                 if dialog == me:
                     return "Избранное"
                 u = mc.getUser(dialog)
                 if u is None:
-                    return str(dialog)
+                    try:
+                        u = MS.getUserSync(int(dialog))
+                        if u is not None:
+                            mc.putUser(u, True)
+                    except Exception:
+                        u = None
+                if u is None:
+                    return miss
                 UO = jclass("org.telegram.messenger.UserObject")
                 name = str(UO.getUserName(u)).strip()
                 un = None
@@ -1955,11 +1993,18 @@ class DeletedSaverPlugin(BasePlugin):
                     un = getattr(u, "username", None)
                 if un:
                     name += " (@%s)" % un
-                return name or str(dialog)
+                return name or miss
             ch = mc.getChat(-dialog)
-            return (str(ch.title) if ch is not None else "").strip() or str(dialog)
+            if ch is None:
+                try:
+                    ch = MS.getChatSync(int(-dialog))
+                    if ch is not None:
+                        mc.putChat(ch, True)
+                except Exception:
+                    ch = None
+            return (str(ch.title) if ch is not None else "").strip() or miss
         except Exception:
-            return str(dialog)
+            return miss
 
     def _call(self, acc, req, timeout=25):
         ev = threading.Event()
@@ -2052,13 +2097,14 @@ class DeletedSaverPlugin(BasePlugin):
         return self._input_peer(acc, target)
 
     def _ensure_topic(self, acc, dialog, target):
-        title = self._title(acc, dialog)[:128]
+        real = self._title(acc, dialog, strict=True)
+        title = (real or str(dialog))[:128]
         with self.lock:
             row = self.db.execute(
                 "SELECT topic, title FROM topics WHERE acc=? AND dialog=? AND target=?",
                 (acc, dialog, target)).fetchone()
         if row:
-            if row["title"] != title:
+            if real and row["title"] != title:
                 self._rename_topic(acc, dialog, target, row["topic"], title)
             return int(row["topic"])
 
@@ -2200,7 +2246,7 @@ class DeletedSaverPlugin(BasePlugin):
                 "SELECT acc, dialog, topic, title FROM topics WHERE target=?" + (" AND acc=?" if acc is not None else ""),
                 (target, acc) if acc is not None else (target,)).fetchall()
         for r in rows:
-            cur = self._title(r["acc"], r["dialog"])[:128]
+            cur = (self._title(r["acc"], r["dialog"], strict=True) or "")[:128]
             if cur and cur != r["title"]:
                 self._rename_topic(r["acc"], r["dialog"], target, r["topic"], cur)
 
