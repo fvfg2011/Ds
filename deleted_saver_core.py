@@ -44,7 +44,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.6.8"
+__version__ = "1.6.9"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -336,6 +336,23 @@ class _ErrHook(MethodHook):
                 STATE["last_error"] = "tg: %s (%s)" % (txt[:60], rn[:40])
         except Exception:
             pass
+
+
+class _HistHook(MethodHook):
+    """ChatActivity.didReceivedNotification: при messagesDidLoad (история чата) добавляет в список
+    сохранённые удалённые сообщения, которых нет в ответе сервера (как AyuHistoryHook в AyuGram)."""
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            if int(param.args[0]) != self.p.ID_LOAD:
+                return
+            self.p._history_merge(int(param.args[1]), param.args[2])
+        except Exception:
+            _fail(traceback.format_exc())
 
 
 class _PushDelHook(MethodHook):
@@ -649,6 +666,18 @@ class DeletedSaverPlugin(BasePlugin):
                     self.hook_method(m, _PushDelHook(self))
                     bp += 1
             STATE["hooks_push"] = bp
+            try:
+                ca = _class("org.telegram.ui.ChatActivity")
+                hh = 0
+                for m in ca.getDeclaredMethods():
+                    pts = m.getParameterTypes()
+                    if str(m.getName()) == "didReceivedNotification" and len(pts) == 3:
+                        self.hook_method(m, _HistHook(self))
+                        hh += 1
+                STATE["hooks_hist"] = hh
+                _log("history hooks: %d" % hh)
+            except Exception:
+                _fail(traceback.format_exc())
             try:
                 ac = _class("org.telegram.ui.Components.AlertsCreator")
                 for m in ac.getDeclaredMethods():
@@ -1861,6 +1890,89 @@ class DeletedSaverPlugin(BasePlugin):
             if m not in keep:
                 lst.add(jint(m))
         self._mark_kept(acc, keep)
+
+    def _history_merge(self, acc, args):
+        """args — Object[] уведомления messagesDidLoad: [0]=dialog, [2]=ArrayList<MessageObject> (новые первыми)."""
+        dialog = int(args[0])
+        if dialog <= 0:
+            return
+        with self.lock:
+            kids = [int(r["mid"]) for r in self.db.execute(
+                "SELECT mid FROM kept WHERE acc=? AND dialog=?", (acc, dialog)).fetchall()]
+        if not kids:
+            return
+        arr = args[2]
+        n = int(arr.size())
+        if n == 0:
+            return
+        have = set()
+        for i in range(n):
+            have.add(int(arr.get(i).getId()))
+        mn = min(have)
+        miss = [m for m in kids if m not in have and m >= mn]
+        if not miss:
+            return
+        msgs = self._tg_load_messages(acc, dialog, miss)
+        if not msgs:
+            self._mlog("история: не удалось достать %d сохранённых из базы" % len(miss))
+            return
+        MO = jclass("org.telegram.messenger.MessageObject")
+        add = []
+        for mid, tl in msgs:
+            try:
+                add.append((mid, MO(acc, tl, True, True)))
+            except Exception:
+                _fail(traceback.format_exc())
+        if not add:
+            return
+        items = [(int(arr.get(i).getId()), arr.get(i)) for i in range(n)] + add
+        items.sort(key=lambda t: -t[0])
+        arr.clear()
+        for _, o in items:
+            arr.add(o)
+        self._mlog("история: возвращено удалённых в чат: %d" % len(add))
+
+    def _tg_load_messages(self, acc, dialog, ids):
+        """TLRPC.Message из базы Telegram: [(mid, message)]."""
+        out = []
+        try:
+            MS = jclass("org.telegram.messenger.MessagesStorage").getInstance(acc)
+            Msg = jclass("org.telegram.tgnet.TLRPC$Message")
+            ev = threading.Event()
+
+            def work():
+                try:
+                    cur = MS.getDatabase().queryFinalized(
+                        "SELECT mid, data FROM messages_v2 WHERE uid = %d AND mid IN(%s)"
+                        % (dialog, ",".join(str(int(x)) for x in ids)))
+                    try:
+                        while cur.next():
+                            mid = int(cur.intValue(0))
+                            data = cur.byteBufferValue(1)
+                            if data is None:
+                                continue
+                            try:
+                                tl = Msg.TLdeserialize(data, data.readInt32(False), False)
+                                if tl is not None:
+                                    try:
+                                        tl.readAttachPath(data, int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId()))
+                                    except Exception:
+                                        pass
+                                    tl.id = mid
+                                    out.append((mid, tl))
+                            finally:
+                                data.reuse()
+                    finally:
+                        cur.dispose()
+                except Exception:
+                    _fail(traceback.format_exc())
+                finally:
+                    ev.set()
+            MS.getStorageQueue().postRunnable(_Run(work))
+            ev.wait(2)
+        except Exception:
+            _fail(traceback.format_exc())
+        return out
 
     def _tg_private(self, acc, ids):
         """Какие из id лежат в собственной базе Telegram как сообщения личных чатов: {mid: dialog}.
