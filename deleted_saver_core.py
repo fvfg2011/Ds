@@ -44,7 +44,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.6.9"
+__version__ = "1.6.11"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -524,8 +524,9 @@ FORCED_SETTINGS = {
     "media_voice": True,
     "media_round": True,
     "media_video": True,
-    # НЕ заблокированы и остаются по умолчанию: keep_forward (пересылка в группу из личных чатов),
-    # save_own, kind_channel, media_file
+    "keep_forward": True,       # удалённые из личных чатов тоже пересылаются в группу
+    "save_own": True,           # мои сообщения тоже сохраняются
+    # НЕ заблокирован и остаётся по умолчанию: media_file
 }
 
 
@@ -1231,7 +1232,7 @@ class DeletedSaverPlugin(BasePlugin):
             if int(arr[0]) in self.buf_temp:
                 self.q.put(("bufrecv", acc, int(arr[0]), int(arr[1]), arr[2]))
             if int(arr[0]) in self.buf_own:
-                self.q.put(("bufown", acc, self.buf_own.pop(int(arr[0])), arr[2]))
+                self.q.put(("bufown", acc, self.buf_own.pop(int(arr[0])), arr[2], int(arr[1])))
         elif nid == self.ID_IFACE and n >= 1:
             try:
                 if int(arr[0]) & self.NAME_MASK:
@@ -1400,7 +1401,7 @@ class DeletedSaverPlugin(BasePlugin):
             if int(mo.getDialogId()) != int(tgt) or not mo.messageOwner.out:
                 return
             if mo.messageOwner.fwd_from is None:
-                return
+                self._mlog("буфер: в General пришло моё сообщение без fwd_from (#%s) — считаю копией" % mo.getId())
             self.buf_temp[int(mo.getId())] = (w[0], w[1], w[2])
             self.buf_wait = None
             self.buf_event.set()
@@ -1447,10 +1448,17 @@ class DeletedSaverPlugin(BasePlugin):
             self.db.commit()
         self._mlog("буфер: копия #%d сохранена для #%d" % (new, mid))
 
-    def _buf_own_sent(self, acc, dialog, msg):
+    def _buf_own_sent(self, acc, dialog, msg, new_id=0):
         try:
             if msg is None:
+                self._mlog("буфер: messageReceivedByServer без сообщения")
                 return
+            try:
+                if new_id and int(msg.id) != int(new_id):
+                    self._mlog("буфер: id в сообщении %s, настоящий %s — исправляю" % (int(msg.id), int(new_id)))
+                    msg.id = int(new_id)
+            except Exception:
+                pass
             try:
                 if not int(msg.dialog_id):
                     msg.dialog_id = int(dialog)
@@ -1458,6 +1466,7 @@ class DeletedSaverPlugin(BasePlugin):
                 pass
             mo = jclass("org.telegram.messenger.MessageObject")(int(acc), msg, False, False)
             rec = self._extract(acc, mo, True)
+            self._mlog("буфер: моё сообщение отправлено, пересылаю (%s #%s)" % (rec["kind"] if rec else "?", rec["mid"] if rec else "?"))
             if rec and rec["kind"] in BUFFER_KINDS:
                 threading.Thread(target=self._buf_forward, args=(acc, rec, mo), daemon=True).start()
         except Exception:
@@ -1545,7 +1554,7 @@ class DeletedSaverPlugin(BasePlugin):
                 elif k == "bufrecv":
                     self._buf_recv(job[1], job[2], job[3], job[4])
                 elif k == "bufown":
-                    self._buf_own_sent(job[1], job[2], job[3])
+                    self._buf_own_sent(job[1], job[2], job[3], job[4] if len(job) > 4 else 0)
                 elif k == "new":
                     self._store(job[1], True)
                     if job[1].get("mo") is not None:
