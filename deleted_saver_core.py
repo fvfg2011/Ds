@@ -45,7 +45,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.7.1"
+__version__ = "1.7.2"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -2000,7 +2000,7 @@ class DeletedSaverPlugin(BasePlugin):
         self._mlog("воркер подключён, слежу за удалёнными")
 
     def _relay_accept(self, acc, mid, text):
-        """Сообщение «DS-CONFIG:<base64 json>» из «Избранного»: запоминаем настройки воркера и стираем сообщение."""
+        """Сообщение «DS-CONFIG:<base64 json>» из «Избранного»: запоминаем настройки воркера."""
         try:
             d = json.loads(base64.b64decode(text[len(CONFIG_PREFIX):].strip()).decode("utf-8"))
             u, t, k = str(d["u"]).rstrip("/"), str(d["t"]), str(d["k"])
@@ -2011,15 +2011,9 @@ class DeletedSaverPlugin(BasePlugin):
             return False
         self.set_setting("relay_cfg", json.dumps({"u": u, "t": t, "k": k}))
         _RELAY["cfg"] = (u, t, k)
+        # сообщение не стираем: тот же аккаунт может быть открыт на другом телефоне, ему оно тоже нужно.
+        # Когда все устройства настроены, юзербот убирает его командой --clear-config.
         self._mlog("DS-CONFIG принят: воркер %s" % u)
-        try:
-            ids = jclass("java.util.ArrayList")()
-            ids.add(jint(int(mid)))
-            me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
-            jclass("org.telegram.messenger.MessagesController").getInstance(acc).deleteMessages(
-                ids, None, None, me, 0, True, 0)
-        except Exception:
-            _fail(traceback.format_exc())
         self._relay_start()
         self._toast("Deleted Saver: воркер настроен")
         return True
