@@ -45,7 +45,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.7.3"
+__version__ = "1.7.4"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -1767,6 +1767,11 @@ class DeletedSaverPlugin(BasePlugin):
                 rows = self.db.execute(
                     "SELECT ts, old, new FROM edits WHERE acc=? AND chan=? AND mid=? ORDER BY ts, rowid",
                     (acc, chan, mid)).fetchall()
+            dialog = int(mo.getDialogId())
+            if dialog > 0 and _relay_cfg():
+                # у юзербота история правок полнее: он видит и то, что случилось, пока Telegram был закрыт
+                threading.Thread(target=self._history_remote, args=(dialog, mid, mo, rows), daemon=True).start()
+                return
             if not rows:
                 self._toast("Истории правок нет: плагин не видел исходный текст", True)
                 return
@@ -1778,6 +1783,32 @@ class DeletedSaverPlugin(BasePlugin):
             self._dialog("История сообщения", "\n\n".join(parts))
         except Exception:
             _fail(traceback.format_exc())
+
+    def _history_remote(self, dialog, mid, mo, rows):
+        """«История» с воркера: юзербот хранит предыдущие версии текста вместе с сообщением."""
+        try:
+            url, token, key = _relay_cfg()
+            body = json.loads(_relay_get("%s/get?chat=%d&mid=%d" % (url, dialog, mid), token))
+            d = _relay_decrypt(key, body["data"]) if body.get("data") else None
+        except Exception as e:
+            self._mlog("история с воркера: %s" % str(e)[:80])
+            d = None
+        if d is not None and d.get("edits"):
+            ed = d["edits"]
+            parts = ["Оригинал · %s\n%s" % (_fmt_time(d.get("date") or mo.messageOwner.date), ed[0].get("old") or "(пусто)")]
+            for i, e in enumerate(ed, 1):
+                new = ed[i].get("old") if i < len(ed) else d.get("text")
+                parts.append("Правка %d · %s\n%s" % (i, _fmt_time(e.get("ts")), new or "(пусто)"))
+            self._dialog("История сообщения", "\n\n".join(parts))
+            return
+        if rows:
+            parts = ["Оригинал · %s\n%s" % (
+                _fmt_time(mo.messageOwner.date), rows[0]["old"] if rows[0]["old"] is not None else "(оригинал неизвестен)")]
+            for i, r in enumerate(rows, 1):
+                parts.append("Правка %d · %s\n%s" % (i, _fmt_time(r["ts"]), r["new"] if r["new"] else "(пусто)"))
+            self._dialog("История сообщения", "\n\n".join(parts))
+            return
+        self._toast("Истории правок нет: сообщение не редактировалось", True)
 
     def _rekey(self, acc, chan, old, new):
         if old == new:
