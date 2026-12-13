@@ -45,7 +45,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.7.4"
+__version__ = "1.7.5"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -2457,8 +2457,8 @@ class DeletedSaverPlugin(BasePlugin):
             self._mlog("правка #%s записана (%d → %d симв.)" % (rec["mid"], len(old), len(rec["text"])))
         if not self.get_setting("save_edited", True):
             return
-        if rec["dialog"] > 0 and self.get_setting("keep_private", True) and not self.get_setting("keep_forward", False):
-            return  # в личных чатах правки смотрим в самом чате
+        if rec["dialog"] > 0 and self.get_setting("keep_private", True):
+            return  # в личных чатах правки не шлём отдельно: они войдут в сообщение об удалении, остальное — в «Истории»
         if not self._passes(rec["acc"], rec["dialog"], rec["out"]):
             return
         who = rec["sender"] or "?"
@@ -2524,6 +2524,20 @@ class DeletedSaverPlugin(BasePlugin):
                 block += row["media"] + "\n"
             if row["text"]:
                 block += "\n" + row["text"]
+            try:
+                with self.lock:
+                    eds = self.db.execute(
+                        "SELECT ts, old, new FROM edits WHERE acc=? AND chan=? AND mid=? ORDER BY ts, rowid",
+                        (acc, chan, mid)).fetchall()
+                if eds:
+                    block += "\n\n✏️ Сообщение редактировали (%d):\nОригинал:\n%s" % (
+                        len(eds), eds[0]["old"] if eds[0]["old"] is not None else "(неизвестен)")
+                    for i, e in enumerate(eds, 1):
+                        block += "\n\nПравка %d · %s:\n%s" % (i, _fmt_time(e["ts"]), e["new"] or "(пусто)")
+                    if len(block) > 3800:
+                        block = block[:3800] + "…"
+            except Exception:
+                _fail(traceback.format_exc())
             if buf and self._buf_move(acc, row, buf, block):
                 sent += 1
                 continue
