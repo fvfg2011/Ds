@@ -45,7 +45,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.8.1"
+__version__ = "1.9.0"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -367,6 +367,8 @@ class _ErrHook(MethodHook):
 
 _RELAY = {"cfg": None}
 CONFIG_PREFIX = "DS-CONFIG:"
+SETTINGS_PREFIX = "DS-SETTINGS:"
+SERVICE_PREFIXES = (CONFIG_PREFIX, SETTINGS_PREFIX)
 
 
 def _relay_cfg():
@@ -467,11 +469,11 @@ class _BubbleHook(MethodHook):
         self.p.ghost_alpha = None
         try:
             p = self.p
-            if not p.kept or not p.get_setting("bubble_ghost", False):
+            if not (p.kept or p.kept_remote) or not p.get_setting("bubble_ghost", False):
                 return
             cell = param.thisObject
             mo = cell.getMessageObject()
-            if mo is None or (int(mo.currentAccount), int(mo.getId())) not in p.kept:
+            if mo is None or not p.is_kept(mo):
                 return
             p.ghost_alpha = 128
             self.md = cell.currentBackgroundDrawable
@@ -522,10 +524,10 @@ class _MeasureHook(MethodHook):
 
     def after_hooked_method(self, param):
         try:
-            if not self.p.kept:
+            if not (self.p.kept or self.p.kept_remote):
                 return
             mo = param.args[0]
-            if (int(mo.currentAccount), int(mo.getId())) not in self.p.kept:
+            if not self.p.is_kept(mo):
                 return
             cell = param.thisObject
             cls = cell.getClass()
@@ -569,7 +571,7 @@ class _TimeHook(MethodHook):
 
     def after_hooked_method(self, param):
         try:
-            if not self.p.kept:
+            if not (self.p.kept or self.p.kept_remote):
                 return
             cur = None
             for a in param.args:
@@ -581,7 +583,7 @@ class _TimeHook(MethodHook):
             res = param.getResult()
             if res is None:
                 return
-            if (int(cur.currentAccount), int(cur.getId())) in self.p.kept:
+            if self.p.is_kept(cur):
                 sb = jclass("android.text.SpannableStringBuilder")()
                 sb.append("")
                 res = param.getResult()
@@ -669,6 +671,7 @@ class DeletedSaverPlugin(BasePlugin):
         self._relay_started = False
         self._relay_start()
         threading.Thread(target=self._relay_scan_saved, daemon=True).start()
+        threading.Thread(target=lambda: (time.sleep(25), self._push_opts()), daemon=True).start()
         _log("loaded")
         self._mlog("— плагин запущен, версия %s —" % __version__)
 
@@ -720,6 +723,7 @@ class DeletedSaverPlugin(BasePlugin):
             "CREATE TABLE IF NOT EXISTS kept(acc INT, mid INT, dialog INT, ts INT, PRIMARY KEY(acc, mid))")
         self.db.commit()
         self.kept = set((r["acc"], r["mid"]) for r in self.db.execute("SELECT acc, mid FROM kept").fetchall())
+        self.kept_remote = set()   # (acc, dialog, mid) для групп и каналов, возвращённых с воркера
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS buf(acc INT, chan INT, mid INT, dialog INT, copy_id INT, ts INT, "
             "PRIMARY KEY(acc, chan, mid))")
@@ -872,6 +876,14 @@ class DeletedSaverPlugin(BasePlugin):
             Header(text="Deleted Saver"),
             Text(text="Цвет мусорки: " + self._trash_hex(), on_click=lambda v: self._pick_color()),
             Divider(text="Остальные настройки заблокированы и включены"),
+            Header(text="Что записывает юзербот"),
+            Switch(key="relay_groups", text="Группы", default=False,
+                   subtext="Удалённое из групп возвращается в чат", on_change=lambda v: self._opts_changed()),
+            Switch(key="relay_channels", text="Каналы", default=False,
+                   subtext="Удалённые посты каналов", on_change=lambda v: self._opts_changed()),
+            Switch(key="relay_bots", text="Боты", default=True,
+                   subtext="Чаты с ботами", on_change=lambda v: self._opts_changed()),
+            Divider(text="Настройки уходят юзерботу через «Избранное»; он применяет их и сразу стирает сообщение"),
             Text(text="Версия: %s" % __version__),
             Text(text="Группа: " + (str(t) if t else "не выбрана (напиши .ds set в нужной группе)")),
             Divider(text=("Обновление: " + upd["result"]) if upd.get("result") else "Обновления проверяются раз в час"),
@@ -1404,6 +1416,8 @@ class DeletedSaverPlugin(BasePlugin):
             o = mo.messageOwner
             if o is None or o.action is not None:
                 return None
+            if o.message and str(o.message).startswith(SERVICE_PREFIXES):
+                return None  # DS-CONFIG / DS-SETTINGS: служебное, не сохраняем и не пересылаем
             mc = jclass("org.telegram.messenger.MessagesController").getInstance(acc)
             dialog = int(mo.getDialogId())
             peer = o.peer_id
@@ -2055,6 +2069,14 @@ class DeletedSaverPlugin(BasePlugin):
                 lst.add(jint(m))
         self._mark_kept(acc, keep)
 
+    def is_kept(self, mo):
+        """Сохранённое (удалённое) сообщение? Личные чаты — по id, группы и каналы — по паре чат+id."""
+        acc, mid = int(mo.currentAccount), int(mo.getId())
+        d = int(mo.getDialogId())
+        if d > 0:
+            return (acc, mid) in self.kept
+        return (acc, d, mid) in self.kept_remote
+
     def _relay_info(self):
         try:
             cfg = _relay_cfg()
@@ -2065,6 +2087,51 @@ class DeletedSaverPlugin(BasePlugin):
                 "настроен" if cfg else "НЕ настроен (нет DS-CONFIG)", c, r["v"] if r else "—")
         except Exception as e:
             return "ошибка: %s" % e
+
+    OPTS_DEFAULT = {"groups": False, "channels": False, "bots": True}
+
+    def _opts_now(self):
+        return {"groups": bool(self.get_setting("relay_groups", False)),
+                "channels": bool(self.get_setting("relay_channels", False)),
+                "bots": bool(self.get_setting("relay_bots", True))}
+
+    def _opts_changed(self):
+        """Переключатель нажат: через пару секунд отправляем юзерботу итоговые настройки (одним сообщением)."""
+        self._opts_ts = time.time()
+        stamp = self._opts_ts
+
+        def later():
+            time.sleep(3)
+            if getattr(self, "_opts_ts", 0) == stamp:
+                self._push_opts()
+        threading.Thread(target=later, daemon=True).start()
+
+    def _push_opts(self, force=False):
+        try:
+            if not _relay_cfg():
+                self._toast("Воркер ещё не настроен: настройки юзербота отправить некуда", True)
+                return
+            opts = self._opts_now()
+            try:
+                last = json.loads(str(self.get_setting("opts_sent", "") or "null"))
+            except Exception:
+                last = None
+            if not force and (last or self.OPTS_DEFAULT) == opts:
+                return
+            acc = self._account()
+            if acc is None:
+                acc = int(jclass("org.telegram.messenger.UserConfig").selectedAccount)
+            me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
+            text = SETTINGS_PREFIX + base64.b64encode(json.dumps(opts).encode()).decode()
+            SMP = jclass("org.telegram.messenger.SendMessagesHelper$SendMessageParams")
+            SMH = jclass("org.telegram.messenger.SendMessagesHelper").getInstance(acc)
+            run_on_ui_thread(lambda: SMH.sendMessage(SMP.of(text, me)))
+            self.set_setting("opts_sent", json.dumps(opts))
+            self._mlog("настройки юзербота отправлены: группы=%s каналы=%s боты=%s" % (
+                opts["groups"], opts["channels"], opts["bots"]))
+            self._toast("Настройки отправлены юзерботу")
+        except Exception:
+            _fail(traceback.format_exc())
 
     def _relay_start(self):
         if self._relay_started or not _relay_cfg():
@@ -2331,16 +2398,37 @@ class DeletedSaverPlugin(BasePlugin):
         m.message = (lab + ("\n" + text if text else "")) if lab else text
         out = bool(d.get("out"))
         me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
-        pe = T("TL_peerUser")()
-        pe.user_id = int(dialog)
+        flags = 2 if out else 0
+        if dialog > 0:
+            pe = T("TL_peerUser")()
+            pe.user_id = int(dialog)
+            fr = T("TL_peerUser")()
+            fr.user_id = int(d.get("from") or (me if out else dialog))
+            m.from_id = fr
+            flags |= 256
+        else:
+            chat = jclass("org.telegram.messenger.MessagesController").getInstance(acc).getChat(-dialog)
+            is_ch = chat is not None and bool(jclass("org.telegram.messenger.ChatObject").isChannel(chat))
+            broadcast = is_ch and not bool(getattr(chat, "megagroup", False))
+            if is_ch:
+                pe = T("TL_peerChannel")()
+                pe.channel_id = int(-dialog)
+            else:
+                pe = T("TL_peerChat")()
+                pe.chat_id = int(-dialog)
+            if broadcast:
+                m.post = True
+                flags |= 16384
+            elif int(d.get("from") or 0) > 0:
+                fr = T("TL_peerUser")()
+                fr.user_id = int(d["from"])
+                m.from_id = fr
+                flags |= 256
         m.peer_id = pe
-        fr = T("TL_peerUser")()
-        fr.user_id = int(d.get("from") or (me if out else dialog))
-        m.from_id = fr
         m.out = out
         m.unread = False
         m.dialog_id = int(dialog)
-        m.flags = 256 | (2 if out else 0)
+        m.flags = flags
         m.media = T("TL_messageMediaEmpty")()
         if RELAY_MEDIA and d.get("file"):
             try:
@@ -2350,14 +2438,12 @@ class DeletedSaverPlugin(BasePlugin):
             except Exception:
                 _fail(traceback.format_exc())
                 m.media = T("TL_messageMediaEmpty")()
-                m.flags = 256 | (2 if out else 0)
+                m.flags = flags
         return m
 
     def _history_merge(self, acc, args):
         """args — Object[] уведомления messagesDidLoad: [0]=dialog, [2]=ArrayList<MessageObject> (новые первыми)."""
         dialog = int(args[0])
-        if dialog <= 0:
-            return
         with self.lock:
             kids = [int(r["mid"]) for r in self.db.execute(
                 "SELECT mid FROM kept WHERE acc=? AND dialog=?", (acc, dialog)).fetchall()]
@@ -2389,7 +2475,10 @@ class DeletedSaverPlugin(BasePlugin):
             if mid not in got and mid in remote:
                 try:
                     msgs.append((mid, self._remote_tl(acc, dialog, remote[mid])))
-                    self.kept.add((acc, mid))
+                    if dialog > 0:
+                        self.kept.add((acc, mid))
+                    else:
+                        self.kept_remote.add((acc, dialog, mid))
                 except Exception:
                     _fail(traceback.format_exc())
         if not msgs:
@@ -2399,6 +2488,8 @@ class DeletedSaverPlugin(BasePlugin):
         add = []
         for mid, tl in msgs:
             try:
+                if dialog < 0 and mid in remote:
+                    self.kept_remote.add((acc, dialog, mid))
                 add.append((mid, MO(acc, tl, True, True)))
             except Exception:
                 _fail(traceback.format_exc())
