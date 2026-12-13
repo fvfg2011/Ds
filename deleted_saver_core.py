@@ -15,6 +15,7 @@ Deleted Saver — плагин для exteraGram.
   .ds clear    — очистить кэш сообщений
   .ds help     — справка
 """
+import base64
 import json
 import queue
 import random
@@ -44,7 +45,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.6.11"
+__version__ = "1.7.1"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -338,6 +339,61 @@ class _ErrHook(MethodHook):
             pass
 
 
+_RELAY = {"cfg": None}
+CONFIG_PREFIX = "DS-CONFIG:"
+
+
+def _relay_cfg():
+    """Адрес/токен/ключ воркера: из загрузчика (RELAY_URL, RELAY_TOKEN, RELAY_KEY) либо из настроек плагина,
+    куда их кладёт сообщение DS-CONFIG из «Избранного» (его пишет юзербот). В репозитории их нет."""
+    g = globals()
+    u, t, k = g.get("RELAY_URL"), g.get("RELAY_TOKEN"), g.get("RELAY_KEY")
+    if u and t and k and "ВАШ" not in str(u):
+        return str(u).rstrip("/"), str(t), str(k)
+    return _RELAY["cfg"]
+
+
+def _relay_get(url, token, timeout=15):
+    c = jclass("java.net.URL")(url).openConnection()
+    c.setConnectTimeout(timeout * 1000)
+    c.setReadTimeout(timeout * 1000)
+    c.setRequestProperty("x-token", token)
+    code = int(c.getResponseCode())
+    if code != 200:
+        raise RuntimeError("воркер ответил HTTP %d" % code)
+    ins = c.getInputStream()
+    bos = jclass("java.io.ByteArrayOutputStream")()
+    buf = jarray(jbyte)(65536)
+    while True:
+        n = int(ins.read(buf))
+        if n < 0:
+            break
+        bos.write(buf, 0, n)
+    ins.close()
+    return bytes(b & 0xFF for b in bos.toByteArray()).decode("utf-8")
+
+
+def _jbytes(b):
+    return jarray(jbyte)([x - 256 if x > 127 else x for x in b])
+
+
+def _relay_decrypt(key_b64, blob):
+    """base64(nonce12 + AES-GCM(json)) -> dict (формат юзербота)."""
+    raw = base64.b64decode(blob)
+    key = base64.b64decode(key_b64)
+    Cipher = jclass("javax.crypto.Cipher")
+    c = Cipher.getInstance("AES/GCM/NoPadding")
+    c.init(2, jclass("javax.crypto.spec.SecretKeySpec")(_jbytes(key), "AES"),
+           jclass("javax.crypto.spec.GCMParameterSpec")(128, _jbytes(raw[:12])))
+    out = c.doFinal(_jbytes(raw[12:]))
+    return json.loads(bytes(b & 0xFF for b in out).decode("utf-8"))
+
+
+_KIND_LABEL = {"photo": "📷 Фото", "video": "🎬 Видео", "voice": "🎤 Голосовое", "round": "⭕ Видеосообщение",
+               "sticker": "🙂 Стикер", "gif": "GIF", "audio": "🎵 Музыка", "file": "📎 Файл",
+               "geo": "📍 Геопозиция", "contact": "👤 Контакт", "poll": "📊 Опрос"}
+
+
 class _HistHook(MethodHook):
     """ChatActivity.didReceivedNotification: при messagesDidLoad (история чата) добавляет в список
     сохранённые удалённые сообщения, которых нет в ответе сервера (как AyuHistoryHook в AyuGram)."""
@@ -573,6 +629,15 @@ class DeletedSaverPlugin(BasePlugin):
         except Exception:
             _fail(traceback.format_exc())
         self._add_history_item()
+        try:
+            saved = json.loads(str(self.get_setting("relay_cfg", "") or "null"))
+            if saved and saved.get("u") and saved.get("t") and saved.get("k"):
+                _RELAY["cfg"] = (str(saved["u"]).rstrip("/"), str(saved["t"]), str(saved["k"]))
+        except Exception:
+            pass
+        self._relay_started = False
+        self._relay_start()
+        threading.Thread(target=self._relay_scan_saved, daemon=True).start()
         _log("loaded")
         self._mlog("— плагин запущен, версия %s —" % __version__)
 
@@ -627,6 +692,11 @@ class DeletedSaverPlugin(BasePlugin):
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS buf(acc INT, chan INT, mid INT, dialog INT, copy_id INT, ts INT, "
             "PRIMARY KEY(acc, chan, mid))")
+        self.db.commit()
+        # удалённые сообщения, которые записал юзербот на втором телефоне (воркер ds-relay)
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS remote(chat INT, mid INT, ts INT, del_ts INT, js TEXT, PRIMARY KEY(chat, mid))")
+        self.db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
         self.db.commit()
         # история правок: каждая запись — «было → стало» с временем правки
         self.db.execute(
@@ -1107,6 +1177,20 @@ class DeletedSaverPlugin(BasePlugin):
             else:
                 self._toast("Проверяю обновление…")
                 threading.Thread(target=lambda: self._toast(fn() or "Готово"), daemon=True).start()
+        elif cmd == "relay":
+            if not _relay_cfg():
+                self._toast("Воркер не настроен (нет RELAY_URL/TOKEN/KEY в загрузчике)", error=True)
+            else:
+                def _go():
+                    try:
+                        n = self._relay_pull(force_all=True)
+                        with self.lock:
+                            c = self.db.execute("SELECT COUNT(*) c FROM remote").fetchone()["c"]
+                        self._toast("Воркер: ответил, новых %d, всего в таблице %d" % (n, c))
+                    except Exception as e:
+                        self._toast("Воркер: %s" % str(e)[:120], error=True)
+                self._toast("Проверяю воркер…")
+                threading.Thread(target=_go, daemon=True).start()
         elif cmd == "status":
             t = self._target()
             with self.lock:
@@ -1165,7 +1249,7 @@ class DeletedSaverPlugin(BasePlugin):
         elif cmd == "clear":
             self._clear_cache()
         else:
-            self._toast(".ds set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update")
+            self._toast(".ds set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay")
 
     # ----- notification hook (UI thread; быстро!) -----
     def _on_notification(self, param):
@@ -1191,6 +1275,14 @@ class DeletedSaverPlugin(BasePlugin):
                 return
             tgt = self._target()
             for mo in _jlist(arr[1]):
+                try:
+                    txt = mo.messageOwner.message
+                    if txt and str(txt).startswith(CONFIG_PREFIX) and not _relay_cfg():
+                        threading.Thread(target=self._relay_accept, args=(acc, int(mo.getId()), str(txt)),
+                                         daemon=True).start()
+                        continue
+                except Exception:
+                    pass
                 self._buf_seen_copy(acc, mo, tgt)
                 rec = self._extract(acc, mo, True)
                 if rec and rec["dialog"] != tgt:  # свои пересылки в группе назначения не кэшируем
@@ -1900,6 +1992,171 @@ class DeletedSaverPlugin(BasePlugin):
                 lst.add(jint(m))
         self._mark_kept(acc, keep)
 
+    def _relay_start(self):
+        if self._relay_started or not _relay_cfg():
+            return
+        self._relay_started = True
+        threading.Thread(target=self._relay_loop, daemon=True).start()
+        self._mlog("воркер подключён, слежу за удалёнными")
+
+    def _relay_accept(self, acc, mid, text):
+        """Сообщение «DS-CONFIG:<base64 json>» из «Избранного»: запоминаем настройки воркера и стираем сообщение."""
+        try:
+            d = json.loads(base64.b64decode(text[len(CONFIG_PREFIX):].strip()).decode("utf-8"))
+            u, t, k = str(d["u"]).rstrip("/"), str(d["t"]), str(d["k"])
+            if not u.startswith("https://") or len(t) < 16 or len(base64.b64decode(k)) != 32:
+                raise ValueError("неверные значения")
+        except Exception as e:
+            self._mlog("DS-CONFIG: не разобрать (%s)" % str(e)[:60])
+            return False
+        self.set_setting("relay_cfg", json.dumps({"u": u, "t": t, "k": k}))
+        _RELAY["cfg"] = (u, t, k)
+        self._mlog("DS-CONFIG принят: воркер %s" % u)
+        try:
+            ids = jclass("java.util.ArrayList")()
+            ids.add(jint(int(mid)))
+            me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
+            jclass("org.telegram.messenger.MessagesController").getInstance(acc).deleteMessages(
+                ids, None, None, me, 0, True, 0)
+        except Exception:
+            _fail(traceback.format_exc())
+        self._relay_start()
+        self._toast("Deleted Saver: воркер настроен")
+        return True
+
+    def _relay_scan_saved(self):
+        """При запуске ищем непринятый DS-CONFIG среди последних сообщений «Избранного»."""
+        time.sleep(10)
+        try:
+            if _relay_cfg():
+                return
+            acc = self._account()
+            if acc is None:
+                acc = int(jclass("org.telegram.messenger.UserConfig").selectedAccount)
+            me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
+            for mid, text in self._tg_recent_texts(acc, me, 30):
+                if text.startswith(CONFIG_PREFIX):
+                    self._relay_accept(acc, mid, text)
+                    break
+        except Exception:
+            _fail(traceback.format_exc())
+
+    def _tg_recent_texts(self, acc, dialog, limit):
+        out = []
+        try:
+            MS = jclass("org.telegram.messenger.MessagesStorage").getInstance(acc)
+            Msg = jclass("org.telegram.tgnet.TLRPC$Message")
+            ev = threading.Event()
+
+            def work():
+                try:
+                    cur = MS.getDatabase().queryFinalized(
+                        "SELECT mid, data FROM messages_v2 WHERE uid = %d ORDER BY mid DESC LIMIT %d" % (dialog, limit))
+                    try:
+                        while cur.next():
+                            mid = int(cur.intValue(0))
+                            data = cur.byteBufferValue(1)
+                            if data is None:
+                                continue
+                            try:
+                                tl = Msg.TLdeserialize(data, data.readInt32(False), False)
+                                if tl is not None and tl.message:
+                                    out.append((mid, str(tl.message)))
+                            finally:
+                                data.reuse()
+                    finally:
+                        cur.dispose()
+                except Exception:
+                    _fail(traceback.format_exc())
+                finally:
+                    ev.set()
+            MS.getStorageQueue().postRunnable(_Run(work))
+            ev.wait(3)
+        except Exception:
+            _fail(traceback.format_exc())
+        return out
+
+    def _relay_loop(self):
+        time.sleep(6)
+        fails = 0
+        while True:
+            try:
+                self._relay_pull()
+                fails = 0
+            except Exception as e:
+                fails += 1
+                if fails in (1, 10, 60):
+                    self._mlog("воркер: ошибка (%s)" % str(e)[:80])
+            time.sleep(60)
+
+    def _relay_pull(self, force_all=False):
+        """Забирает с воркера записи, удалённые после последней проверки; возвращает сколько новых."""
+        cfg = _relay_cfg()
+        if not cfg:
+            return 0
+        url, token, key = cfg
+        with self.lock:
+            r = self.db.execute("SELECT v FROM meta WHERE k='relay_since'").fetchone()
+        since = 0 if force_all or r is None else int(r["v"])
+        total, last = 0, since
+        while True:
+            body = json.loads(_relay_get("%s/deleted?since=%d&limit=500" % (url, since), token))
+            rows = body.get("rows") or []
+            for row in rows:
+                try:
+                    d = _relay_decrypt(key, row["data"])
+                except Exception:
+                    self._mlog("воркер: не расшифровать #%s (другой ключ?)" % row.get("mid"))
+                    continue
+                with self.lock:
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO remote(chat, mid, ts, del_ts, js) VALUES(?,?,?,?,?)",
+                        (int(row["chat"]), int(row["mid"]), int(row["ts"]), int(row["del_ts"]),
+                         json.dumps(d, ensure_ascii=False)))
+                    self.db.commit()
+                total += 1
+                last = max(last, int(row["del_ts"]))
+            if len(rows) < 500:
+                break
+            since = last
+        # на секунду раньше: повторная запись идемпотентна, зато ничего не теряется на границе
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('relay_since', ?)", (str(max(0, last - 1)),))
+            self.db.commit()
+        if total:
+            self._mlog("воркер: получено удалённых: %d" % total)
+        return total
+
+    def _remote_ids(self, dialog):
+        with self.lock:
+            return {int(r["mid"]): r["js"] for r in self.db.execute(
+                "SELECT mid, js FROM remote WHERE chat=?", (int(dialog),)).fetchall()}
+
+    def _remote_tl(self, acc, dialog, js):
+        """TLRPC.Message из записи юзербота (текст; медиа — подпись-заглушка)."""
+        d = json.loads(js)
+        T = lambda n: jclass("org.telegram.tgnet.TLRPC$" + n)
+        m = T("TL_message")()
+        m.id = int(d["mid"])
+        m.date = int(d["date"])
+        text = d.get("text") or ""
+        lab = _KIND_LABEL.get(d.get("kind") or "", "📎 Вложение" if d.get("kind") else "")
+        m.message = (lab + ("\n" + text if text else "")) if lab else text
+        out = bool(d.get("out"))
+        me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
+        pe = T("TL_peerUser")()
+        pe.user_id = int(dialog)
+        m.peer_id = pe
+        fr = T("TL_peerUser")()
+        fr.user_id = int(d.get("from") or (me if out else dialog))
+        m.from_id = fr
+        m.out = out
+        m.unread = False
+        m.dialog_id = int(dialog)
+        m.flags = 256 | (2 if out else 0)
+        m.media = T("TL_messageMediaEmpty")()
+        return m
+
     def _history_merge(self, acc, args):
         """args — Object[] уведомления messagesDidLoad: [0]=dialog, [2]=ArrayList<MessageObject> (новые первыми)."""
         dialog = int(args[0])
@@ -1908,6 +2165,15 @@ class DeletedSaverPlugin(BasePlugin):
         with self.lock:
             kids = [int(r["mid"]) for r in self.db.execute(
                 "SELECT mid FROM kept WHERE acc=? AND dialog=?", (acc, dialog)).fetchall()]
+        bound = self._account()
+        remote = {}
+        try:
+            me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
+            if (bound is None or bound == acc) and dialog != me and dialog not in self._ignored():
+                remote = self._remote_ids(dialog)
+        except Exception:
+            _fail(traceback.format_exc())
+        kids = sorted(set(kids) | set(remote))
         if not kids:
             return
         arr = args[2]
@@ -1922,8 +2188,16 @@ class DeletedSaverPlugin(BasePlugin):
         if not miss:
             return
         msgs = self._tg_load_messages(acc, dialog, miss)
+        got = set(mid for mid, _ in msgs)
+        for mid in miss:
+            if mid not in got and mid in remote:
+                try:
+                    msgs.append((mid, self._remote_tl(acc, dialog, remote[mid])))
+                    self.kept.add((acc, mid))
+                except Exception:
+                    _fail(traceback.format_exc())
         if not msgs:
-            self._mlog("история: не удалось достать %d сохранённых из базы" % len(miss))
+            self._mlog("история: не удалось достать %d сохранённых" % len(miss))
             return
         MO = jclass("org.telegram.messenger.MessageObject")
         add = []
@@ -2107,16 +2381,17 @@ class DeletedSaverPlugin(BasePlugin):
         row = self._get(rec["acc"], rec["chan"], rec["mid"])
         self._store(rec, True)
         if row is None:
-            if rec["edit_date"] < time.time() - 120:
-                return
-            old = None
-        else:
-            old = row["text"]
-            if old == rec["text"]:
-                return
+            # сообщения нет в кэше: отличить правку от реакции/другого обновления нельзя, оригинала всё равно нет
+            if rec["edit_date"] >= time.time() - 120:
+                self._mlog("обновление #%s без оригинала в кэше — правку не записываю (реакция?)" % rec["mid"])
+            return
+        old = row["text"]
+        if old == rec["text"]:
+            return
         # история правок пишется всегда (кроме игнорируемых чатов) — её показывает пункт «История» в меню
         if rec["dialog"] not in self._ignored() and rec["dialog"] != self._target():
             self._record_edit(rec, old)
+            self._mlog("правка #%s записана (%d → %d симв.)" % (rec["mid"], len(old), len(rec["text"])))
         if not self.get_setting("save_edited", True):
             return
         if rec["dialog"] > 0 and self.get_setting("keep_private", True) and not self.get_setting("keep_forward", False):
