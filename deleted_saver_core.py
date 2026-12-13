@@ -45,7 +45,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.8.0"
+__version__ = "1.8.1"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -2315,8 +2315,9 @@ class DeletedSaverPlugin(BasePlugin):
 
     def _remote_ids(self, dialog):
         with self.lock:
-            return {int(r["mid"]): r["js"] for r in self.db.execute(
-                "SELECT mid, js FROM remote WHERE chat=?", (int(dialog),)).fetchall()}
+            rows = self.db.execute("SELECT mid, js FROM remote WHERE chat=?", (int(dialog),)).fetchall()
+        # служебные сообщения DS-CONFIG в чат не возвращаем
+        return {int(r["mid"]): r["js"] for r in rows if CONFIG_PREFIX not in r["js"][:200]}
 
     def _remote_tl(self, acc, dialog, js):
         """TLRPC.Message из записи юзербота (текст; медиа — подпись-заглушка)."""
@@ -2364,7 +2365,7 @@ class DeletedSaverPlugin(BasePlugin):
         remote = {}
         try:
             me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
-            if (bound is None or bound == acc) and dialog != me and dialog not in self._ignored():
+            if (bound is None or bound == acc) and dialog not in self._ignored():
                 remote = self._remote_ids(dialog)
         except Exception:
             _fail(traceback.format_exc())
