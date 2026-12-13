@@ -45,7 +45,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.7.5"
+__version__ = "1.8.0"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -59,6 +59,7 @@ MEDIA_TTL = 3 * 24 * 3600    # неудалённые копии живут не
 # Пример: BUFFER_CHATS = [123456789, "Колюня", "@username"]
 BUFFER_CHATS = [6963479214, "Избранное"]
 BUFFER_KINDS = ("photo", "voice", "round", "video")
+RELAY_MEDIA = True           # возвращать в чат фото/голосовые/кружки/видео из воркера (False — только подпись)
 BUFFER_TTL_H = 10            # копия в General, которую так и не пришлось переносить, стирается через столько часов
 MEDIA_CAP_MB = 1024           # общий лимит папки с копиями
 
@@ -404,6 +405,10 @@ def _jbytes(b):
 
 def _relay_decrypt(key_b64, blob):
     """base64(nonce12 + AES-GCM(json)) -> dict (формат юзербота)."""
+    return json.loads(_relay_decrypt_bytes(key_b64, blob).decode("utf-8"))
+
+
+def _relay_decrypt_bytes(key_b64, blob):
     raw = base64.b64decode(blob)
     key = base64.b64decode(key_b64)
     Cipher = jclass("javax.crypto.Cipher")
@@ -411,7 +416,7 @@ def _relay_decrypt(key_b64, blob):
     c.init(2, jclass("javax.crypto.spec.SecretKeySpec")(_jbytes(key), "AES"),
            jclass("javax.crypto.spec.GCMParameterSpec")(128, _jbytes(raw[:12])))
     out = c.doFinal(_jbytes(raw[12:]))
-    return json.loads(bytes(b & 0xFF for b in out).decode("utf-8"))
+    return bytes(b & 0xFF for b in out)
 
 
 _KIND_LABEL = {"photo": "📷 Фото", "video": "🎬 Видео", "voice": "🎤 Голосовое", "round": "⭕ Видеосообщение",
@@ -2182,6 +2187,10 @@ class DeletedSaverPlugin(BasePlugin):
             if len(rows) < 500:
                 break
             since = last
+        try:
+            self._relay_media_retry(url, token, key)
+        except Exception:
+            _fail(traceback.format_exc())
         # на секунду раньше: повторная запись идемпотентна, зато ничего не теряется на границе
         with self.lock:
             self.db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('relay_since', ?)", (str(max(0, last - 1)),))
@@ -2189,6 +2198,120 @@ class DeletedSaverPlugin(BasePlugin):
         if total:
             self._mlog("воркер: получено удалённых: %d" % total)
         return total
+
+    def _relay_media_retry(self, url, token, key, limit=3):
+        """Докачивает файлы (фото/голосовые/кружки) удалённых сообщений с воркера и кладёт рядом с записью."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT chat, mid, js FROM remote WHERE js LIKE '%\"file\"%' AND js NOT LIKE '%\"local\"%' "
+                "AND js NOT LIKE '%\"nofile\"%' ORDER BY del_ts DESC LIMIT ?", (limit,)).fetchall()
+        if not rows:
+            return
+        base = os.path.join(self.media_dir, "relay")
+        os.makedirs(base, exist_ok=True)
+        for r in rows:
+            d = json.loads(r["js"])
+            meta = d.get("file") or {}
+            try:
+                parts = []
+                n = int(meta.get("n") or 0)
+                for i in range(n):
+                    body = json.loads(_relay_get("%s/blob?chat=%d&mid=%d&idx=%d" % (url, r["chat"], r["mid"], i), token, 30))
+                    if not body.get("data"):
+                        raise RuntimeError("нет куска %d из %d" % (i, n))
+                    parts.append(body["data"])
+                data = _relay_decrypt_bytes(key, "".join(parts))
+                ext = (meta.get("ext") or "").lstrip(".") or {"photo": "jpg", "voice": "ogg"}.get(meta.get("kind"), "mp4")
+                path = os.path.join(base, "%d_%d.%s" % (r["chat"], r["mid"], ext))
+                with open(path, "wb") as f:
+                    f.write(data)
+                d["local"] = path
+                self._mlog("воркер: файл #%d получен (%s, %d КБ)" % (r["mid"], meta.get("kind"), len(data) // 1024))
+            except Exception as e:
+                # куска нет (юзербот не успел скачать) — больше не пробуем, останется подпись
+                msg = str(e)
+                if "нет куска" in msg:
+                    d["nofile"] = True
+                self._mlog("воркер: файл #%d: %s" % (r["mid"], msg[:70]))
+                if "nofile" not in d:
+                    continue
+            with self.lock:
+                self.db.execute("UPDATE remote SET js=? WHERE chat=? AND mid=?",
+                                (json.dumps(d, ensure_ascii=False), r["chat"], r["mid"]))
+                self.db.commit()
+
+    def _remote_media(self, acc, d, m):
+        """Подставляет в TL-сообщение настоящее медиа из скачанного файла; False — осталась подпись."""
+        path = d.get("local")
+        meta = d.get("file") or {}
+        if not path or not os.path.exists(path):
+            return False
+        T = lambda n: jclass("org.telegram.tgnet.TLRPC$" + n)
+        kind = meta.get("kind")
+        uid = (int(d["chat"]) << 20) ^ int(d["mid"])  # стабильный «id» файла
+        fake = -abs(uid) - 1000
+        size = os.path.getsize(path)
+        if kind == "photo":
+            ps = T("TL_photoSize")()
+            ps.type = "x"
+            ps.w = int(meta.get("w") or 800)
+            ps.h = int(meta.get("h") or 600)
+            ps.size = int(size)
+            loc = T("TL_fileLocationToBeDeprecated")()
+            loc.volume_id = int(fake)
+            loc.local_id = 7
+            ps.location = loc
+            photo = T("TL_photo")()
+            photo.id = int(fake)
+            photo.date = int(d["date"])
+            photo.dc_id = 2
+            photo.sizes.add(ps)
+            dest = jclass("org.telegram.messenger.FileLoader").getInstance(acc).getPathToAttach(ps)
+            dest = str(dest.getAbsolutePath())
+            if not os.path.exists(dest):
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copyfile(path, dest)
+            media = T("TL_messageMediaPhoto")()
+            media.photo = photo
+            media.flags = 1
+        elif kind in ("voice", "round", "video"):
+            doc = T("TL_document")()
+            doc.id = int(fake)
+            doc.access_hash = 0
+            doc.date = int(d["date"])
+            doc.dc_id = 2
+            doc.size = int(size)
+            doc.mime_type = str(meta.get("mime") or ("audio/ogg" if kind == "voice" else "video/mp4"))
+            doc.localPath = path
+            dur = int(meta.get("dur") or 0)
+            if kind == "voice":
+                a = T("TL_documentAttributeAudio")()
+                a.voice = True
+                a.duration = dur
+                wave = meta.get("wave")
+                if wave:
+                    a.waveform = _jbytes(base64.b64decode(wave))
+                    a.flags = 1024 | 4
+                else:
+                    a.flags = 1024
+            else:
+                a = T("TL_documentAttributeVideo")()
+                a.round_message = (kind == "round")
+                a.duration = dur
+                a.w = int(meta.get("w") or 384)
+                a.h = int(meta.get("h") or 384)
+                a.flags = 1 if kind == "round" else 0
+            doc.attributes.add(a)
+            media = T("TL_messageMediaDocument")()
+            media.document = doc
+            media.flags = 1
+        else:
+            return False
+        m.media = media
+        m.flags = int(m.flags) | 512
+        m.attachPath = path
+        m.media_unread = False
+        return True
 
     def _remote_ids(self, dialog):
         with self.lock:
@@ -2218,6 +2341,15 @@ class DeletedSaverPlugin(BasePlugin):
         m.dialog_id = int(dialog)
         m.flags = 256 | (2 if out else 0)
         m.media = T("TL_messageMediaEmpty")()
+        if RELAY_MEDIA and d.get("file"):
+            try:
+                if self._remote_media(acc, d, m):
+                    m.message = text  # подпись, если была; метка «📷 Фото» уже не нужна
+                    return m
+            except Exception:
+                _fail(traceback.format_exc())
+                m.media = T("TL_messageMediaEmpty")()
+                m.flags = 256 | (2 if out else 0)
         return m
 
     def _history_merge(self, acc, args):
