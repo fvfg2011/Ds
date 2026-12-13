@@ -45,7 +45,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.7.2"
+__version__ = "1.7.3"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -90,12 +90,37 @@ STATE = {"hooks_nc": 0, "hooks_del": 0, "seen": 0, "cached": 0, "dels": 0, "sent
          "media_ok": 0, "media_fail": 0, "media_sent": 0, "last_error": ""}
 
 
+_LOG_SINK = [None]
+
+
+def _err_line(tb):
+    """Строка с самой ошибкой: не хвост стека («at com.android…»), а исключение с текстом."""
+    lines = [l for l in tb.strip().splitlines() if l.strip()]
+    pick = [l for l in lines if not l.lstrip().startswith(("at ", "File ", "Traceback", "..."))
+            and not l.startswith("    ")]
+    where = ""
+    for l in lines:
+        if l.lstrip().startswith("File ") and "deleted_saver" in l:
+            where = l.strip()  # последний свой кадр
+    msg = (pick[-1] if pick else (lines[-1] if lines else "?"))
+    m = re.search(r"line (\d+), in (\w+)", where)
+    return ("%s [%s:%s]" % (msg, m.group(2), m.group(1)) if m else msg)[:300]
+
+
 def _fail(tb):
+    line = ""
     try:
-        STATE["last_error"] = tb.strip().splitlines()[-1][:300]
+        line = _err_line(tb)
+        STATE["last_error"] = line
     except Exception:
         pass
     _log(tb)
+    try:
+        if _LOG_SINK[0] is not None and line and STATE.get("_last_logged") != line:
+            STATE["_last_logged"] = line
+            _LOG_SINK[0]("ОШИБКА: " + line)
+    except Exception:
+        pass
 
 
 def _class(name):
@@ -617,6 +642,7 @@ class DeletedSaverPlugin(BasePlugin):
         self.msem = threading.Semaphore(3)
         self.to_delete = []
         self._sweep_ts = 0
+        _LOG_SINK[0] = self._mlog
         self._init_consts()
         self._init_db()
         self.worker = threading.Thread(target=self._worker, daemon=True)
@@ -1203,14 +1229,15 @@ class DeletedSaverPlugin(BasePlugin):
                 "Оставлено в чатах (как в Ayu): %d, правок в истории: %d, пункт меню: %s\n"
                 "Событий поймано: %d\nВ кэше: %d (записано: %d)\n"
                 "Удалений замечено: %d\nОтправлено: %d\nМедиа: задач %d, скачано %d, ошибок %d, отправлено %d\n"
-                "Последний пропуск медиа: %s\nМетоды времени: %s\nПоследняя ошибка: %s") % (
+                "Последний пропуск медиа: %s\nМетоды времени: %s\nВоркер: %s\nПоследняя ошибка: %s") % (
                 self._title(acc, t) if t else "не выбрана", self._account(), acc,
                 "да" if self.get_setting("enabled", True) else "нет",
                 STATE["hooks_nc"], STATE["hooks_del"], STATE["hooks_upd"], STATE["hooks_time"], STATE["hooks_push"], STATE["hooks_bubble"], len(self.kept), ec,
                 "да" if STATE["menu"] else "нет",
                 STATE["seen"], n, STATE["cached"],
                 STATE["dels"], STATE["sent"], STATE["media_jobs"], STATE["media_ok"], STATE["media_fail"],
-                STATE["media_sent"], STATE["media_skip"] or "нет", STATE["time_methods"] or "нет", STATE["last_error"] or "нет"))
+                STATE["media_sent"], STATE["media_skip"] or "нет", STATE["time_methods"] or "нет",
+                self._relay_info(), STATE["last_error"] or "нет"))
         elif cmd == "ignore":
             s = self._ignored()
             if dialog in s:
@@ -1991,6 +2018,17 @@ class DeletedSaverPlugin(BasePlugin):
             if m not in keep:
                 lst.add(jint(m))
         self._mark_kept(acc, keep)
+
+    def _relay_info(self):
+        try:
+            cfg = _relay_cfg()
+            with self.lock:
+                c = self.db.execute("SELECT COUNT(*) c FROM remote").fetchone()["c"]
+                r = self.db.execute("SELECT v FROM meta WHERE k='relay_since'").fetchone()
+            return "%s, записей: %d, с %s" % (
+                "настроен" if cfg else "НЕ настроен (нет DS-CONFIG)", c, r["v"] if r else "—")
+        except Exception as e:
+            return "ошибка: %s" % e
 
     def _relay_start(self):
         if self._relay_started or not _relay_cfg():
