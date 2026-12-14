@@ -45,7 +45,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.9.0"
+__version__ = "1.9.1"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -1989,9 +1989,9 @@ class DeletedSaverPlugin(BasePlugin):
             line.setStyle(st)
             self._halo, self._line = halo, line
         halo.setStrokeWidth(4.0 * dens)
-        halo.setColor(0x59000000 - (1 << 32))
+        halo.setColor(jint(0x59000000 - (1 << 32)))
         line.setStrokeWidth(2.0 * dens)
-        line.setColor(0x99FFFFFF - (1 << 32))
+        line.setColor(jint(0x99FFFFFF - (1 << 32)))
         return halo, line
 
     def _pixel_trash(self, text_size):
@@ -2270,7 +2270,7 @@ class DeletedSaverPlugin(BasePlugin):
         """Докачивает файлы (фото/голосовые/кружки) удалённых сообщений с воркера и кладёт рядом с записью."""
         with self.lock:
             rows = self.db.execute(
-                "SELECT chat, mid, js FROM remote WHERE js LIKE '%\"file\"%' AND js NOT LIKE '%\"local\"%' "
+                "SELECT chat, mid, js FROM remote WHERE js LIKE '%\"file\": {%' AND js NOT LIKE '%\"local\"%' "
                 "AND js NOT LIKE '%\"nofile\"%' ORDER BY del_ts DESC LIMIT ?", (limit,)).fetchall()
         if not rows:
             return
@@ -2279,6 +2279,13 @@ class DeletedSaverPlugin(BasePlugin):
         for r in rows:
             d = json.loads(r["js"])
             meta = d.get("file") or {}
+            if not int(meta.get("n") or 0):
+                d["nofile"] = True  # файла у записи нет (например, обычный документ): остаётся подпись
+                with self.lock:
+                    self.db.execute("UPDATE remote SET js=? WHERE chat=? AND mid=?",
+                                    (json.dumps(d, ensure_ascii=False), r["chat"], r["mid"]))
+                    self.db.commit()
+                continue
             try:
                 parts = []
                 n = int(meta.get("n") or 0)
