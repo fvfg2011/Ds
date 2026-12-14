@@ -12,6 +12,7 @@ Deleted Saver — плагин для exteraGram.
   .ds ignore   — вкл/выкл игнор текущего чата
   .ds ignored  — список игнорируемых чатов
   .ds sync     — принудительно проверить переименования
+  .ds devices  — где сейчас запущены плагин и юзербот (последний «пульс»)
   .ds clear    — очистить кэш сообщений
   .ds help     — справка
 """
@@ -45,7 +46,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.9.1"
+__version__ = "1.10.0"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -399,6 +400,23 @@ def _relay_get(url, token, timeout=15):
         bos.write(buf, 0, n)
     ins.close()
     return bytes(b & 0xFF for b in bos.toByteArray()).decode("utf-8")
+
+
+def _relay_post(url, token, body, timeout=15):
+    c = jclass("java.net.URL")(url).openConnection()
+    c.setRequestMethod("POST")
+    c.setConnectTimeout(timeout * 1000)
+    c.setReadTimeout(timeout * 1000)
+    c.setRequestProperty("x-token", token)
+    c.setRequestProperty("content-type", "application/json")
+    c.setDoOutput(True)
+    out = c.getOutputStream()
+    out.write(_jbytes(json.dumps(body).encode("utf-8")))
+    out.close()
+    code = int(c.getResponseCode())
+    if code != 200:
+        raise RuntimeError("воркер ответил HTTP %d" % code)
+    return code
 
 
 def _jbytes(b):
@@ -1220,6 +1238,14 @@ class DeletedSaverPlugin(BasePlugin):
             else:
                 self._toast("Проверяю обновление…")
                 threading.Thread(target=lambda: self._toast(fn() or "Готово"), daemon=True).start()
+        elif cmd == "devices":
+            def _dv():
+                try:
+                    self._relay_hb()
+                    self._dialog("Устройства", self._devices_text())
+                except Exception as e:
+                    self._toast("Устройства: %s" % str(e)[:120], error=True)
+            threading.Thread(target=_dv, daemon=True).start()
         elif cmd == "relay":
             if not _relay_cfg():
                 self._toast("Воркер не настроен (нет RELAY_URL/TOKEN/KEY в загрузчике)", error=True)
@@ -2211,11 +2237,58 @@ class DeletedSaverPlugin(BasePlugin):
             _fail(traceback.format_exc())
         return out
 
+    def _dev_id(self):
+        d = str(self.get_setting("dev_id", "") or "")
+        if not d:
+            d = "pl-" + "".join(random.choice("0123456789abcdef") for _ in range(6))
+            self.set_setting("dev_id", d)
+        return d
+
+    def _relay_hb(self):
+        """Сообщает воркеру «плагин запущен на этом устройстве» (раз в ~5 минут)."""
+        cfg = _relay_cfg()
+        if not cfg:
+            return
+        try:
+            name = "%s %s" % (jclass("android.os.Build").MANUFACTURER, jclass("android.os.Build").MODEL)
+        except Exception:
+            name = "Android"
+        _relay_post(cfg[0] + "/hb", cfg[1], {"id": self._dev_id(), "name": name, "kind": "plugin", "ver": __version__})
+
+    def _devices_text(self):
+        cfg = _relay_cfg()
+        if not cfg:
+            return "Воркер не настроен"
+        d = json.loads(_relay_get(cfg[0] + "/devices", cfg[1]))
+        now = int(d.get("now") or time.time())
+        me = self._dev_id()
+        lines = []
+        for r in d.get("rows", []):
+            age = max(0, now - int(r["seen"]))
+            if age < 90:
+                ago = "сейчас на связи"
+            elif age < 3600:
+                ago = "%d мин назад" % (age // 60)
+            else:
+                ago = "%d ч %d мин назад" % (age // 3600, age % 3600 // 60)
+            who = "юзербот" if r["kind"] == "userbot" else "плагин"
+            mark = " (это устройство)" if r["id"] == me else ""
+            on = "🟢" if age < 600 else "🔴"
+            lines.append("%s %s %s — %s, v%s, %s%s" % (on, who, r["id"], r["name"], r["ver"], ago, mark))
+        return "\n".join(lines) or "Устройств пока нет"
+
     def _relay_loop(self):
         time.sleep(6)
         fails = 0
+        tick = 0
         while True:
             try:
+                if tick % 5 == 0:
+                    try:
+                        self._relay_hb()
+                    except Exception as e:
+                        self._mlog("пульс: %s" % str(e)[:80])
+                tick += 1
                 self._relay_pull()
                 fails = 0
             except Exception as e:
