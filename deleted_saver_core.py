@@ -46,7 +46,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.10.0"
+__version__ = "1.10.1"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -2307,23 +2307,30 @@ class DeletedSaverPlugin(BasePlugin):
             r = self.db.execute("SELECT v FROM meta WHERE k='relay_since'").fetchone()
         since = 0 if force_all or r is None else int(r["v"])
         total, last = 0, since
+        with self.lock:
+            known = {(int(x["chat"]), int(x["mid"])): int(x["del_ts"])
+                     for x in self.db.execute("SELECT chat, mid, del_ts FROM remote").fetchall()}
         while True:
             body = json.loads(_relay_get("%s/deleted?since=%d&limit=500" % (url, since), token))
             rows = body.get("rows") or []
+            batch = []
             for row in rows:
+                last = max(last, int(row["del_ts"]))
+                if known.get((int(row["chat"]), int(row["mid"]))) == int(row["del_ts"]):
+                    continue  # уже есть: не расшифровываем и не трогаем (иначе слетают скачанные файлы)
                 try:
                     d = _relay_decrypt(key, row["data"])
                 except Exception:
                     self._mlog("воркер: не расшифровать #%s (другой ключ?)" % row.get("mid"))
                     continue
+                batch.append((int(row["chat"]), int(row["mid"]), int(row["ts"]), int(row["del_ts"]),
+                              json.dumps(d, ensure_ascii=False)))
+            if batch:  # одна запись в базу на страницу, а не по одной (блокировка базы тормозила интерфейс)
                 with self.lock:
-                    self.db.execute(
-                        "INSERT OR REPLACE INTO remote(chat, mid, ts, del_ts, js) VALUES(?,?,?,?,?)",
-                        (int(row["chat"]), int(row["mid"]), int(row["ts"]), int(row["del_ts"]),
-                         json.dumps(d, ensure_ascii=False)))
+                    self.db.executemany(
+                        "INSERT OR REPLACE INTO remote(chat, mid, ts, del_ts, js) VALUES(?,?,?,?,?)", batch)
                     self.db.commit()
-                total += 1
-                last = max(last, int(row["del_ts"]))
+                total += len(batch)
             if len(rows) < 500:
                 break
             since = last
