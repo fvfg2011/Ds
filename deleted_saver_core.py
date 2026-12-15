@@ -47,7 +47,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.10.4"
+__version__ = "1.12.0"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -420,6 +420,40 @@ def _relay_post(url, token, body, timeout=15):
     return code
 
 
+def _relay_claim(key):
+    """«Кто первый»: когда плагин запущен на двух устройствах одного аккаунта, событие отправляет только одно.
+    Нет воркера или ошибка связи — отправляем (лучше дубль, чем потеря)."""
+    cfg = _relay_cfg()
+    if not cfg:
+        return True
+    try:
+        c = jclass("java.net.URL")(cfg[0] + "/claim").openConnection()
+        c.setRequestMethod("POST")
+        c.setConnectTimeout(6000)
+        c.setReadTimeout(6000)
+        c.setRequestProperty("x-token", cfg[1])
+        c.setRequestProperty("content-type", "application/json")
+        c.setDoOutput(True)
+        out = c.getOutputStream()
+        out.write(_jbytes(json.dumps({"k": key}).encode("utf-8")))
+        out.close()
+        if int(c.getResponseCode()) != 200:
+            return True
+        ins = c.getInputStream()
+        bos = jclass("java.io.ByteArrayOutputStream")()
+        buf = jarray(jbyte)(1024)
+        while True:
+            n = int(ins.read(buf))
+            if n < 0:
+                break
+            bos.write(buf, 0, n)
+        ins.close()
+        body = bytes(b & 0xFF for b in bos.toByteArray()).decode("utf-8")
+        return bool(json.loads(body).get("first", True))
+    except Exception:
+        return True
+
+
 def _jbytes(b):
     return jarray(jbyte)([x - 256 if x > 127 else x for x in b])
 
@@ -641,6 +675,8 @@ class DeletedSaverPlugin(BasePlugin):
 
     # ----- настройки: всё нужное включено и заблокировано, меняется только цвет мусорки -----
     def get_setting(self, key, default=None):
+        if key == "kind_channel":
+            return bool(super().get_setting("relay_channels", False))  # каналы — по тому же переключателю, что и у юзербота
         if key in FORCED_SETTINGS:
             return FORCED_SETTINGS[key]
         return super().get_setting(key, default)
@@ -2802,7 +2838,8 @@ class DeletedSaverPlugin(BasePlugin):
         if rec["media"]:
             block += rec["media"] + "\n"
         block += "\nБыло:\n%s\n\nСтало:\n%s" % (old if old is not None else "(оригинал неизвестен)", rec["text"])
-        self._forward(rec["acc"], rec["dialog"], block)
+        self._forward(rec["acc"], rec["dialog"], block,
+                      claim="e:%d:%d:%d" % (rec["dialog"], rec["mid"], int(rec["edit_date"] or 0)))
 
     def _buf_copies_gone(self, acc, ids):
         """Копию в General стёрли руками — забываем её, при удалении оригинала сработает обычный путь (из файла)."""
@@ -2877,7 +2914,7 @@ class DeletedSaverPlugin(BasePlugin):
             if buf and self._buf_move(acc, row, buf, block):
                 sent += 1
                 continue
-            self._forward(acc, row["dialog"], block, row)
+            self._forward(acc, row["dialog"], block, row, claim=None if buf else "d:%d:%d" % (row["dialog"], mid))
             sent += 1
         if extra:
             last = None
@@ -3473,9 +3510,12 @@ class DeletedSaverPlugin(BasePlugin):
             return "MEDIA_ERROR"
         return None
 
-    def _forward(self, acc, dialog, text, row=None):
+    def _forward(self, acc, dialog, text, row=None, claim=None):
         target = self._target()
         if not target:
+            return
+        if claim and not _relay_claim(claim):
+            self._mlog("пропуск %s: уже отправило другое устройство" % claim)
             return
         self._ensure_chat(acc, target)
         path = None
