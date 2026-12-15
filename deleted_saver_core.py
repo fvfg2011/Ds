@@ -12,6 +12,7 @@ Deleted Saver — плагин для exteraGram.
   .ds ignore   — вкл/выкл игнор текущего чата
   .ds ignored  — список игнорируемых чатов
   .ds sync     — принудительно проверить переименования
+  .ds purge <чат> <с> <по> — стереть локальные записи воркера за промежуток (время сегодняшнее)
   .ds devices  — где сейчас запущены плагин и юзербот (последний «пульс»)
   .ds clear    — очистить кэш сообщений
   .ds help     — справка
@@ -46,7 +47,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.10.1"
+__version__ = "1.10.3"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -1318,8 +1319,24 @@ class DeletedSaverPlugin(BasePlugin):
             self.q.put(("classes",))
         elif cmd == "clear":
             self._clear_cache()
+        elif cmd == "purge":
+            # .ds purge <id чата> <ЧЧ:ММ[:СС]> <ЧЧ:ММ[:СС]> — стереть из локальной таблицы воркера записи чата за сегодняшний промежуток
+            try:
+                chat = int(parts[2])
+
+                def _t(x):
+                    h = [int(v) for v in x.split(":")] + [0, 0]
+                    lt = time.localtime()
+                    return int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h[0], h[1], h[2], 0, 0, -1)))
+                a, b = _t(parts[3]), _t(parts[4])
+                with self.lock:
+                    n = self.db.execute("DELETE FROM remote WHERE chat=? AND ts BETWEEN ? AND ?", (chat, a, b)).rowcount
+                    self.db.commit()
+                self._toast("Стёрто локальных записей: %d. Переоткрой чат" % n)
+            except Exception:
+                self._toast(".ds purge <id чата> <с ЧЧ:ММ:СС> <по ЧЧ:ММ:СС> (время сегодняшнее, по сообщению)", error=True)
         else:
-            self._toast(".ds set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay")
+            self._toast(".ds set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay | devices | purge")
 
     # ----- notification hook (UI thread; быстро!) -----
     def _on_notification(self, param):
@@ -2015,7 +2032,7 @@ class DeletedSaverPlugin(BasePlugin):
             line.setStyle(st)
             self._halo, self._line = halo, line
         halo.setStrokeWidth(4.0 * dens)
-        halo.setColor(jint(0x59000000 - (1 << 32)))
+        halo.setColor(jint(0x59000000))  # старший бит не выставлен: значение и так помещается в знаковый int
         line.setStrokeWidth(2.0 * dens)
         line.setColor(jint(0x99FFFFFF - (1 << 32)))
         return halo, line
@@ -2307,7 +2324,11 @@ class DeletedSaverPlugin(BasePlugin):
             r = self.db.execute("SELECT v FROM meta WHERE k='relay_since'").fetchone()
         since = 0 if force_all or r is None else int(r["v"])
         total, last = 0, since
+        tgt = self._target()
         with self.lock:
+            if tgt:
+                self.db.execute("DELETE FROM remote WHERE chat=?", (tgt,))
+                self.db.commit()
             known = {(int(x["chat"]), int(x["mid"])): int(x["del_ts"])
                      for x in self.db.execute("SELECT chat, mid, del_ts FROM remote").fetchall()}
         while True:
@@ -2316,6 +2337,8 @@ class DeletedSaverPlugin(BasePlugin):
             batch = []
             for row in rows:
                 last = max(last, int(row["del_ts"]))
+                if tgt and int(row["chat"]) == tgt:
+                    continue
                 if known.get((int(row["chat"]), int(row["mid"]))) == int(row["del_ts"]):
                     continue  # уже есть: не расшифровываем и не трогаем (иначе слетают скачанные файлы)
                 try:
@@ -2468,6 +2491,8 @@ class DeletedSaverPlugin(BasePlugin):
         return True
 
     def _remote_ids(self, dialog):
+        if dialog and dialog == self._target():
+            return {}  # группа «Удалёнки» сама не восстанавливается: иначе удалённое там возвращалось бы обратно
         with self.lock:
             rows = self.db.execute("SELECT mid, js FROM remote WHERE chat=?", (int(dialog),)).fetchall()
         # служебные сообщения DS-CONFIG в чат не возвращаем
