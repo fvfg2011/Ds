@@ -47,7 +47,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.10.3"
+__version__ = "1.10.4"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -1204,13 +1204,13 @@ class DeletedSaverPlugin(BasePlugin):
                 return HookResult()
             cmd = parts[1].lower() if len(parts) > 1 else "help"
             dialog = int(params.peer)
-            self._command(int(account), dialog, cmd)
+            self._command(int(account), dialog, cmd, parts)
             return HookResult(strategy=HookStrategy.CANCEL)
         except Exception:
             _fail(traceback.format_exc())
             return HookResult()
 
-    def _command(self, acc, dialog, cmd):
+    def _command(self, acc, dialog, cmd, parts=()):
         mc = jclass("org.telegram.messenger.MessagesController").getInstance(acc)
         if cmd == "set":
             if dialog > 0:
