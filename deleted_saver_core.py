@@ -47,7 +47,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -726,6 +726,9 @@ class DeletedSaverPlugin(BasePlugin):
         except Exception:
             pass
         self._relay_started = False
+        self._update_pending = None
+        self._banner_started = False
+        threading.Thread(target=lambda: (time.sleep(15), self._check_update_pending()), daemon=True).start()
         self._relay_start()
         threading.Thread(target=self._relay_scan_saved, daemon=True).start()
         threading.Thread(target=self._hello_loop, daemon=True).start()
@@ -942,7 +945,7 @@ class DeletedSaverPlugin(BasePlugin):
             Switch(key="relay_bots", text="Боты", default=True,
                    subtext="Чаты с ботами", on_change=lambda v: self._opts_changed()),
             Divider(text="Настройки уходят юзерботу через «Избранное»; он применяет их и сразу стирает сообщение"),
-            Text(text="Версия: %s" % __version__),
+            Text(text="Версия: %s" % __version__ + ((" (скачана %s, перезапусти Telegram)" % self._update_pending) if getattr(self, "_update_pending", None) else "")),
             Text(text="Группа: " + (str(t) if t else "не выбрана (напиши .ds set в нужной группе)")),
             Divider(text=("Обновление: " + upd["result"]) if upd.get("result") else "Обновления проверяются раз в час"),
         ]
@@ -2362,6 +2365,61 @@ class DeletedSaverPlugin(BasePlugin):
             lines.append("%s %s %s — %s, v%s, %s%s" % (on, who, r["id"], r["name"], r["ver"], ago, mark))
         return "\n".join(lines) or "Устройств пока нет"
 
+    # ----- обновление по версии с воркера -----
+    @staticmethod
+    def _vtuple(s):
+        try:
+            return tuple(int(x) for x in str(s).strip().split("."))
+        except Exception:
+            return (0,)
+
+    def _cached_core_version(self):
+        """Версия ядра, лежащего в кэше загрузчика (то, что запустится после перезапуска Telegram)."""
+        try:
+            base = jclass("org.telegram.messenger.ApplicationLoader").applicationContext.getFilesDir().getAbsolutePath()
+            with open(os.path.join(str(base), "deleted_saver_core.py"), "r", encoding="utf-8") as f:
+                head = f.read(6000)
+            m = re.search(r'^__version__\s*=\s*"([^"]+)"', head, re.M)
+            return m.group(1) if m else None
+        except Exception:
+            return None
+
+    def _check_update_pending(self):
+        cv = self._cached_core_version()
+        if cv and self._vtuple(cv) > self._vtuple(__version__):
+            if self._update_pending != cv:
+                self._update_pending = cv
+                self._mlog("обновление %s скачано, нужен перезапуск Telegram" % cv)
+            if not self._banner_started:
+                self._banner_started = True
+                threading.Thread(target=self._banner_loop, daemon=True).start()
+            return True
+        return False
+
+    def _check_version(self):
+        """Спрашиваем воркер, какая версия самая новая; если выше нашей — сразу скачиваем (через загрузчик)."""
+        if self._check_update_pending():
+            return
+        cfg = _relay_cfg()
+        if not cfg:
+            return
+        latest = json.loads(_relay_get(cfg[0] + "/version", cfg[1])).get("latest")
+        if not latest or self._vtuple(latest) <= self._vtuple(__version__):
+            return
+        fn = globals().get("_ds_update_now")
+        if fn is None:
+            return
+        self._mlog("на воркере версия %s, у нас %s — скачиваю" % (latest, __version__))
+        res = fn()
+        self._mlog("загрузчик: %s" % res)
+        self._check_update_pending()
+
+    def _banner_loop(self):
+        """Сообщение о новой версии снизу: не уходит, пока плагин не перезапущен (Telegram сам прячет его через пару секунд, поэтому показываем заново)."""
+        while self._update_pending:
+            self._toast("Deleted Saver: доступна версия %s. Перезапусти Telegram" % self._update_pending)
+            time.sleep(8)
+
     def _relay_loop(self):
         time.sleep(6)
         fails = 0
@@ -2373,6 +2431,10 @@ class DeletedSaverPlugin(BasePlugin):
                         self._relay_hb()
                     except Exception as e:
                         self._mlog("пульс: %s" % str(e)[:80])
+                    try:
+                        self._check_version()
+                    except Exception as e:
+                        self._mlog("версия: %s" % str(e)[:80])
                 tick += 1
                 self._relay_pull()
                 fails = 0
