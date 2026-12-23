@@ -47,7 +47,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.12.0"
+__version__ = "1.13.0"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -370,7 +370,9 @@ class _ErrHook(MethodHook):
 _RELAY = {"cfg": None}
 CONFIG_PREFIX = "DS-CONFIG:"
 SETTINGS_PREFIX = "DS-SETTINGS:"
-SERVICE_PREFIXES = (CONFIG_PREFIX, SETTINGS_PREFIX)
+HELLO_PREFIX = "DS-HELLO:"
+ACK_PREFIX = "DS-ACK:"
+SERVICE_PREFIXES = (CONFIG_PREFIX, SETTINGS_PREFIX, HELLO_PREFIX, ACK_PREFIX)
 
 
 def _relay_cfg():
@@ -726,6 +728,7 @@ class DeletedSaverPlugin(BasePlugin):
         self._relay_started = False
         self._relay_start()
         threading.Thread(target=self._relay_scan_saved, daemon=True).start()
+        threading.Thread(target=self._hello_loop, daemon=True).start()
         threading.Thread(target=lambda: (time.sleep(25), self._push_opts()), daemon=True).start()
         _log("loaded")
         self._mlog("— плагин запущен, версия %s —" % __version__)
@@ -2221,8 +2224,14 @@ class DeletedSaverPlugin(BasePlugin):
 
     def _relay_accept(self, acc, mid, text):
         """Сообщение «DS-CONFIG:<base64 json>» из «Избранного»: запоминаем настройки воркера."""
+        body = text[len(CONFIG_PREFIX):].strip()
+        dev = None
+        if "|" in body:  # адресный конфиг: DS-CONFIG:<id устройства>|<base64>; чужой пропускаем
+            dev, body = body.split("|", 1)
+            if dev != self._dev_id():
+                return False
         try:
-            d = json.loads(base64.b64decode(text[len(CONFIG_PREFIX):].strip()).decode("utf-8"))
+            d = json.loads(base64.b64decode(body).decode("utf-8"))
             u, t, k = str(d["u"]).rstrip("/"), str(d["t"]), str(d["k"])
             if not u.startswith("https://") or len(t) < 16 or len(base64.b64decode(k)) != 32:
                 raise ValueError("неверные значения")
@@ -2234,9 +2243,33 @@ class DeletedSaverPlugin(BasePlugin):
         # сообщение не стираем: тот же аккаунт может быть открыт на другом телефоне, ему оно тоже нужно.
         # Когда все устройства настроены, юзербот убирает его командой --clear-config.
         self._mlog("DS-CONFIG принят: воркер %s" % u)
+        if dev:
+            self._saved_say(acc, ACK_PREFIX + dev)  # юзербот по подтверждению сотрёт конфиг, запрос и подтверждение
         self._relay_start()
         self._toast("Deleted Saver: воркер настроен")
         return True
+
+    def _saved_say(self, acc, text):
+        me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
+        SMP = jclass("org.telegram.messenger.SendMessagesHelper$SendMessageParams")
+        SMH = jclass("org.telegram.messenger.SendMessagesHelper").getInstance(acc)
+        run_on_ui_thread(lambda: SMH.sendMessage(SMP.of(text, me)))
+
+    def _hello_loop(self):
+        """Нет настроек воркера: просим юзербота прислать их именно этому устройству (DS-HELLO:<id>)."""
+        time.sleep(20)
+        tries = 0
+        while not _relay_cfg() and tries < 144:  # раз в 10 минут, сутки
+            try:
+                acc = self._account()
+                if acc is None:
+                    acc = int(jclass("org.telegram.messenger.UserConfig").selectedAccount)
+                self._saved_say(acc, HELLO_PREFIX + self._dev_id())
+                self._mlog("запрос настроек у юзербота отправлен (%s)" % self._dev_id())
+            except Exception:
+                _fail(traceback.format_exc())
+            tries += 1
+            time.sleep(600)
 
     def _relay_scan_saved(self):
         """При запуске ищем непринятый DS-CONFIG среди последних сообщений «Избранного»."""
@@ -2249,8 +2282,7 @@ class DeletedSaverPlugin(BasePlugin):
                 acc = int(jclass("org.telegram.messenger.UserConfig").selectedAccount)
             me = int(jclass("org.telegram.messenger.UserConfig").getInstance(acc).getClientUserId())
             for mid, text in self._tg_recent_texts(acc, me, 30):
-                if text.startswith(CONFIG_PREFIX):
-                    self._relay_accept(acc, mid, text)
+                if text.startswith(CONFIG_PREFIX) and self._relay_accept(acc, mid, text):
                     break
         except Exception:
             _fail(traceback.format_exc())
