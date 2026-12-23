@@ -47,7 +47,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -419,7 +419,16 @@ def _relay_post(url, token, body, timeout=15):
     code = int(c.getResponseCode())
     if code != 200:
         raise RuntimeError("воркер ответил HTTP %d" % code)
-    return code
+    ins = c.getInputStream()
+    bos = jclass("java.io.ByteArrayOutputStream")()
+    buf = jarray(jbyte)(4096)
+    while True:
+        n = int(ins.read(buf))
+        if n < 0:
+            break
+        bos.write(buf, 0, n)
+    ins.close()
+    return bytes(b & 0xFF for b in bos.toByteArray()).decode("utf-8")
 
 
 def _relay_claim(key):
@@ -494,6 +503,32 @@ class _HistHook(MethodHook):
             if int(param.args[0]) != self.p.ID_LOAD:
                 return
             self.p._history_merge(int(param.args[1]), param.args[2])
+        except Exception:
+            _fail(traceback.format_exc())
+
+
+class _HintClick(dynamic_proxy(jclass("android.view.View$OnClickListener"))):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onClick(self, v):
+        try:
+            self.fn()
+        except Exception:
+            _fail(traceback.format_exc())
+
+
+class _HintHook(MethodHook):
+    """DialogsActivity.updateDialogsHint(): после него рисуем в верхней панели (под папками) плашку «доступно обновление»."""
+
+    def __init__(self, plugin):
+        super().__init__()
+        self.p = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            self.p._on_dialogs_hint(param)
         except Exception:
             _fail(traceback.format_exc())
 
@@ -685,6 +720,10 @@ class DeletedSaverPlugin(BasePlugin):
 
     # ----- lifecycle -----
     def on_plugin_load(self):
+        self._hint_acts = []
+        self._hint_method = None
+        self._update_pending = None
+        self._banner_started = False
         self.q = queue.Queue()
         self.self_deleted = {}
         self.buf_lock = threading.Lock()
@@ -843,6 +882,19 @@ class DeletedSaverPlugin(BasePlugin):
                         hh += 1
                 STATE["hooks_hist"] = hh
                 _log("history hooks: %d" % hh)
+            except Exception:
+                _fail(traceback.format_exc())
+            try:
+                da = _class("org.telegram.ui.DialogsActivity")
+                hn = 0
+                for m in da.getDeclaredMethods():
+                    if str(m.getName()) == "updateDialogsHint" and len(m.getParameterTypes()) == 0:
+                        m.setAccessible(True)
+                        self._hint_method = m
+                        self.hook_method(m, _HintHook(self))
+                        hn += 1
+                STATE["hooks_hint"] = hn
+                _log("hint hooks: %d" % hn)
             except Exception:
                 _fail(traceback.format_exc())
             try:
@@ -1362,23 +1414,37 @@ class DeletedSaverPlugin(BasePlugin):
         elif cmd == "clear":
             self._clear_cache()
         elif cmd == "purge":
-            # .ds purge <id чата> <ЧЧ:ММ[:СС]> <ЧЧ:ММ[:СС]> — стереть из локальной таблицы воркера записи чата за сегодняшний промежуток
+            # .ds purge <id чата> [ДД.ММ ]ЧЧ:ММ[:СС] [ДД.ММ ]ЧЧ:ММ[:СС] — стереть записи чата за промежуток (по времени сообщения):
+            # и локально, и на воркере. Дата необязательна (по умолчанию сегодня).
             try:
                 chat = int(parts[2])
+                found = re.findall(r"(?:(\d{1,2})\.(\d{1,2})\s+)?(\d{1,2}):(\d{2})(?::(\d{2}))?", " ".join(parts[3:]))
+                if len(found) != 2:
+                    raise ValueError("нужны два времени")
+                lt = time.localtime()
 
-                def _t(x):
-                    h = [int(v) for v in x.split(":")] + [0, 0]
-                    lt = time.localtime()
-                    return int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h[0], h[1], h[2], 0, 0, -1)))
-                a, b = _t(parts[3]), _t(parts[4])
+                def _t(g):
+                    d, mo, h, mi, sec = g
+                    return int(time.mktime((lt.tm_year, int(mo) if mo else lt.tm_mon, int(d) if d else lt.tm_mday,
+                                            int(h), int(mi), int(sec or 0), 0, 0, -1)))
+                a, b = _t(found[0]), _t(found[1])
                 with self.lock:
                     n = self.db.execute("DELETE FROM remote WHERE chat=? AND ts BETWEEN ? AND ?", (chat, a, b)).rowcount
                     self.db.commit()
-                self._toast("Стёрто локальных записей: %d. Переоткрой чат" % n)
+                w = "воркер не настроен"
+                cfg = _relay_cfg()
+                if cfg:
+                    try:
+                        w = "на воркере: %s" % json.loads(_relay_post(cfg[0] + "/purge", cfg[1], {"chat": chat, "from": a, "to": b})).get("n")
+                    except Exception as e:
+                        w = "воркер: %s" % str(e)[:60]
+                self._toast("Стёрто локально: %d, %s. Переоткрой чат" % (n, w))
             except Exception:
-                self._toast(".ds purge <id чата> <с ЧЧ:ММ:СС> <по ЧЧ:ММ:СС> (время сегодняшнее, по сообщению)", error=True)
+                self._toast(".ds purge <id чата> [ДД.ММ ]ЧЧ:ММ[:СС] [ДД.ММ ]ЧЧ:ММ[:СС] (время сообщения; без даты — сегодня)", error=True)
+        elif cmd == "sweep":
+            threading.Thread(target=lambda: self._toast(self._buf_sweep_report()), daemon=True).start()
         else:
-            self._toast(".ds set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay | devices | purge")
+            self._toast(".ds set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay | devices | purge | sweep")
 
     # ----- notification hook (UI thread; быстро!) -----
     def _on_notification(self, param):
@@ -1754,6 +1820,12 @@ class DeletedSaverPlugin(BasePlugin):
             _fail(traceback.format_exc())
             return False
 
+    def _buf_sweep_report(self):
+        with self.lock:
+            total = self.db.execute("SELECT COUNT(*) c FROM buf").fetchone()["c"]
+        n = self._buf_sweep()
+        return "Буфер: в базе было %d, старше %d ч стёрто %d" % (total, BUFFER_TTL_H, n)
+
     def _buf_sweep(self):
         cutoff = int(time.time()) - BUFFER_TTL_H * 3600
         with self.lock:
@@ -1763,6 +1835,9 @@ class DeletedSaverPlugin(BasePlugin):
         for r in old:
             self.buf_mo.pop((r["acc"], r["chan"], r["mid"]), None)
             self._buf_delete_copy(r["acc"], r["copy_id"])
+        if old:
+            self._mlog("буфер: стёрто копий старше %d ч: %d" % (BUFFER_TTL_H, len(old)))
+        return len(old)
 
     # ───────────── worker thread ─────────────
     def _worker(self):
@@ -2178,7 +2253,8 @@ class DeletedSaverPlugin(BasePlugin):
     def _opts_now(self):
         return {"groups": bool(self.get_setting("relay_groups", False)),
                 "channels": bool(self.get_setting("relay_channels", False)),
-                "bots": bool(self.get_setting("relay_bots", True))}
+                "bots": bool(self.get_setting("relay_bots", True)),
+                "skip": [self._target()] if self._target() else []}
 
     def _opts_changed(self):
         """Переключатель нажат: через пару секунд отправляем юзерботу итоговые настройки (одним сообщением)."""
@@ -2415,10 +2491,63 @@ class DeletedSaverPlugin(BasePlugin):
         self._check_update_pending()
 
     def _banner_loop(self):
-        """Сообщение о новой версии снизу: не уходит, пока плагин не перезапущен (Telegram сам прячет его через пару секунд, поэтому показываем заново)."""
+        """Плашка под папками (список чатов) не уходит, пока плагин не перезапущен. Если её нельзя нарисовать
+        в этой версии Telegram, показываем обычное сообщение снизу раз в минуту."""
+        self._toast("Deleted Saver: доступна версия %s. Перезапусти Telegram" % self._update_pending)
+        self._refresh_hint()
         while self._update_pending:
-            self._toast("Deleted Saver: доступна версия %s. Перезапусти Telegram" % self._update_pending)
-            time.sleep(8)
+            time.sleep(60)
+            if not STATE.get("hooks_hint"):
+                self._toast("Deleted Saver: доступна версия %s. Перезапусти Telegram" % self._update_pending)
+            else:
+                self._refresh_hint()
+
+    def _on_dialogs_hint(self, param):
+        if not getattr(self, "_update_pending", None):
+            return
+        act = param.thisObject
+        cell = _get_field(act, "dialogsHintCell")
+        panel = _get_field(act, "topPanelLayout")
+        if cell is None or panel is None:
+            return
+        if _get_field(act, "folderId") or _get_field(act, "initialDialogsType"):
+            return  # только главный список чатов
+        WR = jclass("java.lang.ref.WeakReference")
+        acts = self._hint_acts
+        for r in list(acts):
+            k = r.get()
+            if k is None:
+                acts.remove(r)
+            elif k.equals(act):
+                break
+        else:
+            acts.append(WR(act))
+            del acts[:-4]
+        cell.clear()
+        cell.setText("Deleted Saver: версия %s" % self._update_pending,
+                     "Обновление скачано. Перезапусти Telegram, чтобы оно применилось")
+        cell.setOnClickListener(_HintClick(lambda: self._toast("Закрой Telegram полностью и открой снова")))
+        panel.setViewVisible(cell, True)
+
+    def _refresh_hint(self):
+        m = self._hint_method
+        if m is None:
+            return
+
+        def _do():
+            for r in list(self._hint_acts):
+                a = r.get()
+                if a is None or a.getFragmentView() is None:
+                    self._hint_acts.remove(r)
+                    continue
+                try:
+                    m.invoke(a)
+                except Exception:
+                    _fail(traceback.format_exc())
+        try:
+            run_on_ui_thread(_do)
+        except Exception:
+            pass
 
     def _relay_loop(self):
         time.sleep(6)
