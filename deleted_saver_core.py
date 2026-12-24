@@ -47,7 +47,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.15.0"
+__version__ = "1.15.1"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -1442,7 +1442,11 @@ class DeletedSaverPlugin(BasePlugin):
             except Exception:
                 self._toast(".ds purge <id чата> [ДД.ММ ]ЧЧ:ММ[:СС] [ДД.ММ ]ЧЧ:ММ[:СС] (время сообщения; без даты — сегодня)", error=True)
         elif cmd == "sweep":
-            threading.Thread(target=lambda: self._toast(self._buf_sweep_report()), daemon=True).start()
+            try:
+                hrs = float(parts[2]) if len(parts) > 2 else None
+            except Exception:
+                hrs = None
+            threading.Thread(target=lambda: self._toast(self._buf_sweep_report(hrs)), daemon=True).start()
         else:
             self._toast(".ds set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay | devices | purge | sweep")
 
@@ -1701,6 +1705,9 @@ class DeletedSaverPlugin(BasePlugin):
         tgt = self._target()
         if not tgt or not self.get_setting("enabled", True) or rec["dialog"] == tgt:
             return
+        if not _relay_claim("b:%d:%d" % (rec["chan"], rec["mid"])):
+            self._mlog("буфер: копию #%s уже делает другое устройство" % rec["mid"])
+            return
         with self.buf_lock:
             try:
                 self._ensure_chat(acc, tgt)
@@ -1820,14 +1827,15 @@ class DeletedSaverPlugin(BasePlugin):
             _fail(traceback.format_exc())
             return False
 
-    def _buf_sweep_report(self):
+    def _buf_sweep_report(self, hours=None):
+        h = BUFFER_TTL_H if hours is None else hours
         with self.lock:
             total = self.db.execute("SELECT COUNT(*) c FROM buf").fetchone()["c"]
-        n = self._buf_sweep()
-        return "Буфер: в базе было %d, старше %d ч стёрто %d" % (total, BUFFER_TTL_H, n)
+        n = self._buf_sweep(h)
+        return "Буфер: в базе было %d, старше %s ч стёрто %d" % (total, h, n)
 
-    def _buf_sweep(self):
-        cutoff = int(time.time()) - BUFFER_TTL_H * 3600
+    def _buf_sweep(self, hours=None):
+        cutoff = int(time.time()) - (BUFFER_TTL_H if hours is None else hours) * 3600
         with self.lock:
             old = self.db.execute("SELECT * FROM buf WHERE ts<?", (cutoff,)).fetchall()
             self.db.execute("DELETE FROM buf WHERE ts<?", (cutoff,))
@@ -1836,7 +1844,7 @@ class DeletedSaverPlugin(BasePlugin):
             self.buf_mo.pop((r["acc"], r["chan"], r["mid"]), None)
             self._buf_delete_copy(r["acc"], r["copy_id"])
         if old:
-            self._mlog("буфер: стёрто копий старше %d ч: %d" % (BUFFER_TTL_H, len(old)))
+            self._mlog("буфер: стёрто копий старше %s ч: %d" % (BUFFER_TTL_H if hours is None else hours, len(old)))
         return len(old)
 
     # ───────────── worker thread ─────────────
@@ -3137,7 +3145,7 @@ class DeletedSaverPlugin(BasePlugin):
             if buf and self._buf_move(acc, row, buf, block):
                 sent += 1
                 continue
-            self._forward(acc, row["dialog"], block, row, claim=None if buf else "d:%d:%d" % (row["dialog"], mid))
+            self._forward(acc, row["dialog"], block, row, claim="d:%d:%d" % (row["dialog"], mid), claim_delay=0 if buf else 6)
             sent += 1
         if extra:
             last = None
@@ -3733,10 +3741,12 @@ class DeletedSaverPlugin(BasePlugin):
             return "MEDIA_ERROR"
         return None
 
-    def _forward(self, acc, dialog, text, row=None, claim=None):
+    def _forward(self, acc, dialog, text, row=None, claim=None, claim_delay=0):
         target = self._target()
         if not target:
             return
+        if claim and claim_delay:
+            time.sleep(claim_delay)  # у устройства без копии из буфера: даём «хозяину» копии отправить первым
         if claim and not _relay_claim(claim):
             self._mlog("пропуск %s: уже отправило другое устройство" % claim)
             return
