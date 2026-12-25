@@ -12,7 +12,8 @@ Deleted Saver — плагин для exteraGram.
   .ds ignore   — вкл/выкл игнор текущего чата
   .ds ignored  — список игнорируемых чатов
   .ds sync     — принудительно проверить переименования
-  .ds purge <чат> <с> <по> — стереть локальные записи воркера за промежуток (время сегодняшнее)
+  .ds purge <чат> — стереть чат целиком (кэш, правки, воркер)
+  .ds purge <чат> <с> <по> — то же за промежуток времени (дата ДД.ММ необязательна)
   .ds devices  — где сейчас запущены плагин и юзербот (последний «пульс»)
   .ds clear    — очистить кэш сообщений
   .ds help     — справка
@@ -47,7 +48,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.15.1"
+__version__ = "1.15.2"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -1418,6 +1419,9 @@ class DeletedSaverPlugin(BasePlugin):
             # и локально, и на воркере. Дата необязательна (по умолчанию сегодня).
             try:
                 chat = int(parts[2])
+                if len(parts) == 3:
+                    self._purge_chat(chat)  # .ds purge <id> — стереть чат целиком
+                    return
                 found = re.findall(r"(?:(\d{1,2})\.(\d{1,2})\s+)?(\d{1,2}):(\d{2})(?::(\d{2}))?", " ".join(parts[3:]))
                 if len(found) != 2:
                     raise ValueError("нужны два времени")
@@ -1440,7 +1444,7 @@ class DeletedSaverPlugin(BasePlugin):
                         w = "воркер: %s" % str(e)[:60]
                 self._toast("Стёрто локально: %d, %s. Переоткрой чат" % (n, w))
             except Exception:
-                self._toast(".ds purge <id чата> [ДД.ММ ]ЧЧ:ММ[:СС] [ДД.ММ ]ЧЧ:ММ[:СС] (время сообщения; без даты — сегодня)", error=True)
+                self._toast(".ds purge <id чата> — стереть чат целиком; .ds purge <id чата> [ДД.ММ ]ЧЧ:ММ[:СС] [ДД.ММ ]ЧЧ:ММ[:СС] — за промежуток", error=True)
         elif cmd == "sweep":
             try:
                 hrs = float(parts[2]) if len(parts) > 2 else None
@@ -1826,6 +1830,36 @@ class DeletedSaverPlugin(BasePlugin):
         except Exception:
             _fail(traceback.format_exc())
             return False
+
+    def _purge_chat(self, chat):
+        """Стирает чат целиком: кэш сообщений, правки, «сохранённые» пометки, буфер, записи воркера (локально и на воркере).
+        Темы в «Удалёнках» остаются: это только привязка чат -> тема."""
+        def _run():
+            try:
+                with self.lock:
+                    c = self.db
+                    n_r = c.execute("DELETE FROM remote WHERE chat=?", (chat,)).rowcount
+                    n_m = c.execute("DELETE FROM msgs WHERE dialog=?", (chat,)).rowcount
+                    c.execute("DELETE FROM edits WHERE dialog=?", (chat,))
+                    c.execute("DELETE FROM kept WHERE dialog=?", (chat,))
+                    c.execute("DELETE FROM buf WHERE dialog=?", (chat,))
+                    c.commit()
+                    self.kept = set((r["acc"], r["mid"]) for r in c.execute("SELECT acc, mid FROM kept").fetchall())
+                    self.kept_remote = set(k for k in self.kept_remote if k[1] != chat)
+                w = "воркер не настроен"
+                cfg = _relay_cfg()
+                if cfg:
+                    try:
+                        w = "на воркере: %s" % json.loads(_relay_post(
+                            cfg[0] + "/purge", cfg[1], {"chat": chat, "from": 1, "to": 4102444800})).get("n")
+                    except Exception as e:
+                        w = "воркер: %s" % str(e)[:60]
+                self._mlog("purge чата %d: remote %d, msgs %d, %s" % (chat, n_r, n_m, w))
+                self._toast("Чат %d стёрт: локально %d + %d, %s. Переоткрой чат" % (chat, n_r, n_m, w))
+            except Exception:
+                _fail(traceback.format_exc())
+                self._toast("purge: ошибка, см. .ds log", error=True)
+        threading.Thread(target=_run, daemon=True).start()
 
     def _buf_sweep_report(self, hours=None):
         h = BUFFER_TTL_H if hours is None else hours
