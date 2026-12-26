@@ -48,7 +48,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.15.4"
+__version__ = "1.15.5"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -2571,9 +2571,15 @@ class DeletedSaverPlugin(BasePlugin):
         cell.setOnClickListener(_HintClick(lambda a=act: self._confirm_restart(a)))
         panel.setViewVisible(cell, True)
 
-    def _confirm_restart(self, act):
-        """Клик по плашке: предупреждаем, что сейчас будет перезапуск, и по подтверждению — жёстко рестартуем Telegram."""
+    def _confirm_restart(self, frag):
+        """Клик по плашке: предупреждаем, что сейчас будет перезапуск, и по подтверждению — жёстко рестартуем Telegram.
+        frag — это DialogsActivity (фрагмент), а не Activity; настоящий Activity для AlertDialog берём через getParentActivity()."""
         try:
+            act = None
+            try:
+                act = frag.getParentActivity() if frag is not None else None
+            except Exception:
+                _fail(traceback.format_exc())
             if act is None or act.isFinishing():
                 self._restart_app()
                 return
