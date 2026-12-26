@@ -48,7 +48,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.15.3"
+__version__ = "1.15.4"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
