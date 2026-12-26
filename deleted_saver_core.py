@@ -48,7 +48,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.15.7"
+__version__ = "1.15.8"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -1452,26 +1452,36 @@ class DeletedSaverPlugin(BasePlugin):
                 hrs = None
             threading.Thread(target=lambda: self._toast(self._buf_sweep_report(hrs)), daemon=True).start()
         elif cmd == "clear-edits":
-            # .ds clear-edits [id чата] — стереть локальную историю правок («История» по долгому нажатию):
-            # всю, либо только для одного чата. Чистит только локальную таблицу edits; то, что хранит
-            # юзербот на воркере (история правок в самой записи сообщения), этой командой не трогается.
+            # .ds clear-edits [id чата] — скрыть историю правок («История» по долгому нажатию) до текущего
+            # момента: всю, либо только для одного чата. Чистит локальную таблицу edits И ставит порог
+            # в meta (edits_cleared_all / edits_cleared_<chat>), чтобы «История» для личных чатов с воркером
+            # (где правки тянутся из записи юзербота, а не из локальной БД) тоже перестала их показывать.
+            # Саму запись на воркере физически не трогает — там зашифрованный блоб, править его отсюда нечем;
+            # новые правки после этого момента снова будут видны как обычно.
             try:
+                now = int(time.time())
                 if len(parts) > 2:
                     chat = int(parts[2])
                     with self.lock:
                         n = self.db.execute("DELETE FROM edits WHERE dialog=?", (chat,)).rowcount
+                        self.db.execute(
+                            "INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                            ("edits_cleared_%d" % chat, str(now)))
                         self.db.commit()
-                    self._toast("История правок чата %d стёрта: %d запис(ь/и/ей) локально. "
-                                "То, что хранит юзербот на воркере, не затронуто" % (chat, n))
+                    self._toast("История правок чата %d скрыта по %s: %d запис(ь/и/ей) стёрто локально, "
+                                "старые правки на воркере больше не показываются" % (chat, _fmt_time(now), n))
                 else:
                     with self.lock:
                         n = self.db.execute("DELETE FROM edits").rowcount
+                        self.db.execute(
+                            "INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                            ("edits_cleared_all", str(now)))
                         self.db.commit()
-                    self._toast("История правок стёрта целиком: %d запис(ь/и/ей) локально. "
-                                "То, что хранит юзербот на воркере, не затронуто" % n)
+                    self._toast("История правок скрыта по %s везде: %d запис(ь/и/ей) стёрто локально, "
+                                "старые правки на воркере больше не показываются" % (_fmt_time(now), n))
             except Exception:
                 _fail(traceback.format_exc())
-                self._toast(".ds clear-edits [id чата] — стереть локальную историю правок: всю или для одного чата", error=True)
+                self._toast(".ds clear-edits [id чата] — скрыть историю правок до текущего момента: всю или для одного чата", error=True)
         else:
             self._toast(".ds set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay | devices | purge | sweep | clear-edits")
 
@@ -1991,6 +2001,19 @@ class DeletedSaverPlugin(BasePlugin):
         except Exception:
             _fail(traceback.format_exc())
 
+    def _edits_cutoff(self, chat):
+        """Момент последнего «.ds clear-edits»: правки с ts <= этого порога в «Истории» больше не показываем
+        (ни локальные, ни те, что хранит юзербот на воркере — физически их не трогаем, только скрываем)."""
+        try:
+            with self.lock:
+                rows = self.db.execute(
+                    "SELECT v FROM meta WHERE k IN ('edits_cleared_all', ?)",
+                    ("edits_cleared_%d" % chat,)).fetchall()
+            vals = [int(r["v"]) for r in rows if r["v"]]
+            return max(vals) if vals else 0
+        except Exception:
+            return 0
+
     def _on_history_click(self, context):
         try:
             mo = context.get("message")
@@ -2005,14 +2028,15 @@ class DeletedSaverPlugin(BasePlugin):
             except Exception:
                 pass
             mid = int(mo.getId())
+            dialog = int(mo.getDialogId())
+            cutoff = self._edits_cutoff(dialog)
             with self.lock:
                 rows = self.db.execute(
-                    "SELECT ts, old, new FROM edits WHERE acc=? AND chan=? AND mid=? ORDER BY ts, rowid",
-                    (acc, chan, mid)).fetchall()
-            dialog = int(mo.getDialogId())
+                    "SELECT ts, old, new FROM edits WHERE acc=? AND chan=? AND mid=? AND ts>? ORDER BY ts, rowid",
+                    (acc, chan, mid, cutoff)).fetchall()
             if dialog > 0 and _relay_cfg():
                 # у юзербота история правок полнее: он видит и то, что случилось, пока Telegram был закрыт
-                threading.Thread(target=self._history_remote, args=(dialog, mid, mo, rows), daemon=True).start()
+                threading.Thread(target=self._history_remote, args=(dialog, mid, mo, rows, cutoff), daemon=True).start()
                 return
             if not rows:
                 self._toast("Истории правок нет: плагин не видел исходный текст", True)
@@ -2026,7 +2050,7 @@ class DeletedSaverPlugin(BasePlugin):
         except Exception:
             _fail(traceback.format_exc())
 
-    def _history_remote(self, dialog, mid, mo, rows):
+    def _history_remote(self, dialog, mid, mo, rows, cutoff=0):
         """«История» с воркера: юзербот хранит предыдущие версии текста вместе с сообщением."""
         try:
             url, token, key = _relay_cfg()
@@ -2036,13 +2060,14 @@ class DeletedSaverPlugin(BasePlugin):
             self._mlog("история с воркера: %s" % str(e)[:80])
             d = None
         if d is not None and d.get("edits"):
-            ed = d["edits"]
-            parts = ["Оригинал · %s\n%s" % (_fmt_time(d.get("date") or mo.messageOwner.date), ed[0].get("old") or "(пусто)")]
-            for i, e in enumerate(ed, 1):
-                new = ed[i].get("old") if i < len(ed) else d.get("text")
-                parts.append("Правка %d · %s\n%s" % (i, _fmt_time(e.get("ts")), new or "(пусто)"))
-            self._dialog("История сообщения", "\n\n".join(parts))
-            return
+            ed = [e for e in d["edits"] if int(e.get("ts") or 0) > cutoff]
+            if ed:
+                parts = ["Оригинал · %s\n%s" % (_fmt_time(d.get("date") or mo.messageOwner.date), ed[0].get("old") or "(пусто)")]
+                for i, e in enumerate(ed, 1):
+                    new = ed[i].get("old") if i < len(ed) else d.get("text")
+                    parts.append("Правка %d · %s\n%s" % (i, _fmt_time(e.get("ts")), new or "(пусто)"))
+                self._dialog("История сообщения", "\n\n".join(parts))
+                return
         if rows:
             parts = ["Оригинал · %s\n%s" % (
                 _fmt_time(mo.messageOwner.date), rows[0]["old"] if rows[0]["old"] is not None else "(оригинал неизвестен)")]
