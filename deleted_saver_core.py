@@ -48,7 +48,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.15.2"
+__version__ = "1.15.3"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -2567,9 +2567,57 @@ class DeletedSaverPlugin(BasePlugin):
             del acts[:-4]
         cell.clear()
         cell.setText("Deleted Saver: версия %s" % self._update_pending,
-                     "Обновление скачано. Перезапусти Telegram, чтобы оно применилось")
-        cell.setOnClickListener(_HintClick(lambda: self._toast("Закрой Telegram полностью и открой снова")))
+                     "Обновление скачано. Нажми, чтобы перезапустить Telegram")
+        cell.setOnClickListener(_HintClick(lambda a=act: self._confirm_restart(a)))
         panel.setViewVisible(cell, True)
+
+    def _confirm_restart(self, act):
+        """Клик по плашке: предупреждаем, что сейчас будет перезапуск, и по подтверждению — жёстко рестартуем Telegram."""
+        try:
+            if act is None or act.isFinishing():
+                self._restart_app()
+                return
+
+            class _RestartClick(dynamic_proxy(jclass("android.content.DialogInterface$OnClickListener"))):
+                def __init__(self, fn):
+                    super().__init__()
+                    self.fn = fn
+
+                def onClick(self, d, w):
+                    try:
+                        self.fn()
+                    except Exception:
+                        _fail(traceback.format_exc())
+
+            ver = self._update_pending
+            b = jclass("android.app.AlertDialog$Builder")(act)
+            b.setTitle("Обновление Deleted Saver")
+            b.setMessage("Доступна версия %s. Telegram сейчас закроется и перезапустится, чтобы применить обновление." % ver)
+            b.setPositiveButton("Перезапустить", _RestartClick(self._restart_app))
+            b.setNegativeButton("Отмена", None)
+            b.show()
+        except Exception:
+            _fail(traceback.format_exc())
+            self._toast("Не удалось открыть диалог подтверждения", error=True)
+
+    def _restart_app(self):
+        """Жёсткий перезапуск процесса Telegram: ставим intent на релонч и убиваем процесс."""
+        try:
+            ctx = jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+            pkg = ctx.getPackageName()
+            intent = ctx.getPackageManager().getLaunchIntentForPackage(pkg)
+            if intent is None:
+                self._toast("Не удалось перезапустить автоматически. Закрой Telegram полностью и открой снова", error=True)
+                return
+            Intent = jclass("android.content.Intent")
+            intent.setFlags(int(Intent.FLAG_ACTIVITY_NEW_TASK) | int(Intent.FLAG_ACTIVITY_CLEAR_TASK))
+            ctx.startActivity(intent)
+            Process = jclass("android.os.Process")
+            Process.killProcess(Process.myPid())
+            jclass("java.lang.System").exit(0)
+        except Exception:
+            _fail(traceback.format_exc())
+            self._toast("Не удалось перезапустить автоматически. Закрой Telegram полностью и открой снова", error=True)
 
     def _refresh_hint(self):
         m = self._hint_method
