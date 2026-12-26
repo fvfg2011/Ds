@@ -48,7 +48,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.15.6"
+__version__ = "1.15.7"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -1451,8 +1451,29 @@ class DeletedSaverPlugin(BasePlugin):
             except Exception:
                 hrs = None
             threading.Thread(target=lambda: self._toast(self._buf_sweep_report(hrs)), daemon=True).start()
+        elif cmd == "clear-edits":
+            # .ds clear-edits [id чата] — стереть локальную историю правок («История» по долгому нажатию):
+            # всю, либо только для одного чата. Чистит только локальную таблицу edits; то, что хранит
+            # юзербот на воркере (история правок в самой записи сообщения), этой командой не трогается.
+            try:
+                if len(parts) > 2:
+                    chat = int(parts[2])
+                    with self.lock:
+                        n = self.db.execute("DELETE FROM edits WHERE dialog=?", (chat,)).rowcount
+                        self.db.commit()
+                    self._toast("История правок чата %d стёрта: %d запис(ь/и/ей) локально. "
+                                "То, что хранит юзербот на воркере, не затронуто" % (chat, n))
+                else:
+                    with self.lock:
+                        n = self.db.execute("DELETE FROM edits").rowcount
+                        self.db.commit()
+                    self._toast("История правок стёрта целиком: %d запис(ь/и/ей) локально. "
+                                "То, что хранит юзербот на воркере, не затронуто" % n)
+            except Exception:
+                _fail(traceback.format_exc())
+                self._toast(".ds clear-edits [id чата] — стереть локальную историю правок: всю или для одного чата", error=True)
         else:
-            self._toast(".ds set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay | devices | purge | sweep")
+            self._toast(".ds set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay | devices | purge | sweep | clear-edits")
 
     # ----- notification hook (UI thread; быстро!) -----
     def _on_notification(self, param):
