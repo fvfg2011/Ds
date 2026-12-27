@@ -52,7 +52,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.16.1"
+__version__ = "1.16.2"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -2803,7 +2803,16 @@ class DeletedSaverPlugin(BasePlugin):
                 if cur is not None and str(cur.getClass().getSimpleName()) == "DialogsActivity":
                     known = any(r.get() is not None and r.get().equals(cur) for r in self._hint_acts)
                     if not known:
-                        self._apply_hint(cur)
+                        # важно звать настоящий updateDialogsHint() через рефлексию, а не _apply_hint
+                        # напрямую: поля dialogsHintCell/topPanelLayout, похоже, лениво создаются
+                        # только внутри самого метода. Вызов добавит фрагмент в _hint_acts через хук.
+                        if m is not None:
+                            try:
+                                m.invoke(cur)
+                            except Exception:
+                                _fail(traceback.format_exc())
+                        else:
+                            self._apply_hint(cur)
             except Exception:
                 _fail(traceback.format_exc())
         try:
