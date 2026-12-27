@@ -7,6 +7,8 @@ Deleted Saver — плагин для exteraGram.
 тема переименовывается тоже.
 
 Команды (пишутся в любом чате, сообщение не отправляется):
+  .ds          — окно настроек (цвет мусорки, что пишет юзербот) — самый простой способ
+  .ds settings — то же самое окно
   .ds set      — сделать ТЕКУЩИЙ чат группой назначения (нужна группа с включёнными темами)
   .ds status   — статус
   .ds ignore   — вкл/выкл игнор текущего чата
@@ -14,9 +16,10 @@ Deleted Saver — плагин для exteraGram.
   .ds sync     — принудительно проверить переименования
   .ds purge <чат> — стереть чат целиком (кэш, правки, воркер)
   .ds purge <чат> <с> <по> — то же за промежуток времени (дата ДД.ММ необязательна)
+  .ds clear-edits [чат] — скрыть историю правок до сейчас (всю или по чату)
   .ds devices  — где сейчас запущены плагин и юзербот (последний «пульс»)
   .ds clear    — очистить кэш сообщений
-  .ds help     — справка
+  .ds help     — полный список команд
 """
 import base64
 import json
@@ -48,7 +51,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.15.9"
+__version__ = "1.16.0"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -58,9 +61,11 @@ MEDIA_MAX_MB = 50            # больше не скачиваем (видео/
 MEDIA_WAIT = 120             # сколько ждать скачивания, сек
 MEDIA_TTL = 3 * 24 * 3600    # неудалённые копии живут не дольше 3 суток
 # ── БУФЕР: чаты, медиа из которых сразу пересылается в «тему без названия» (General) ──
-# Впиши id чата (число, как в `.ds status`/логе) или часть названия/юзернейма (строка, без учёта регистра).
+# Отключено (пусто) — пересылка из выбранных чатов больше не делается. Остальной код буфера
+# (_is_buf_chat/_buf_forward/_buf_move/...) остался в файле неактивным: пустой список — он
+# нигде не срабатывает. Понадобится снова — впиши сюда id чата (число) или часть названия/юзернейма.
 # Пример: BUFFER_CHATS = [123456789, "Колюня", "@username"]
-BUFFER_CHATS = [6963479214, "Избранное"]
+BUFFER_CHATS = []
 BUFFER_KINDS = ("photo", "voice", "round", "video")
 RELAY_MEDIA = True           # возвращать в чат фото/голосовые/кружки/видео из воркера (False — только подпись)
 BUFFER_TTL_H = 10            # копия в General, которую так и не пришлось переносить, стирается через столько часов
@@ -1297,7 +1302,9 @@ class DeletedSaverPlugin(BasePlugin):
             parts = msg.strip().split()
             if parts[0] != ".ds":
                 return HookResult()
-            cmd = parts[1].lower() if len(parts) > 1 else "help"
+            # просто ".ds" без слов, без лишнего — сразу окно настроек (легче всего запомнить и напечатать);
+            # полный список команд — отдельно по ".ds help"
+            cmd = parts[1].lower() if len(parts) > 1 else "settings"
             dialog = int(params.peer)
             self._command(int(account), dialog, cmd, parts)
             return HookResult(strategy=HookStrategy.CANCEL)
@@ -1482,8 +1489,13 @@ class DeletedSaverPlugin(BasePlugin):
             except Exception:
                 _fail(traceback.format_exc())
                 self._toast(".ds clear-edits [id чата] — скрыть историю правок до текущего момента: всю или для одного чата", error=True)
+        elif cmd == "settings":
+            # .ds (без слов) или .ds settings — окно с настройками вместо похода в Настройки → Плагины →
+            # Deleted Saver. Нажатие на пункт сразу меняет значение и переоткрывает то же окно с новым
+            # состоянием (кроме цвета — там открывается отдельный пикер).
+            self._open_settings()
         else:
-            self._toast(".ds set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay | devices | purge | sweep | clear-edits")
+            self._toast(".ds (без слов) — окно настроек | help | set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay | devices | purge | sweep | clear-edits")
 
     # ----- notification hook (UI thread; быстро!) -----
     def _on_notification(self, param):
@@ -2096,6 +2108,65 @@ class DeletedSaverPlugin(BasePlugin):
 
     def _trash_hex(self):
         return self._hex("trash_color", "#B4B4B4")
+
+    def _settings_items(self):
+        """(подпись пункта, ключ настройки или None для цвета)."""
+        on = lambda key, default: "ВКЛ" if bool(self.get_setting(key, default)) else "ВЫКЛ"
+        return [
+            ("Цвет мусорки: %s" % self._trash_hex(), None),
+            ("Группы юзербота: %s" % on("relay_groups", False), "relay_groups"),
+            ("Каналы юзербота: %s" % on("relay_channels", False), "relay_channels"),
+            ("Боты юзербота: %s" % on("relay_bots", True), "relay_bots"),
+        ]
+
+    def _open_settings(self, act=None):
+        """Окно настроек поверх текущего чата — команда .ds (без слов) вместо похода
+        в Настройки → Плагины → Deleted Saver. Нажатие на пункт сразу меняет значение
+        и переоткрывает то же окно, чтобы было видно новое состояние."""
+        def _do():
+            try:
+                from ui.alert import AlertDialogBuilder
+                a = act
+                if a is None:
+                    from client_utils import get_last_fragment
+                    frag = get_last_fragment()
+                    a = frag.getParentActivity() if frag is not None else None
+                if a is None:
+                    self._toast("Не удалось открыть настройки: нет открытого окна", error=True)
+                    return
+
+                rows = self._settings_items()
+                labels = [r[0] for r in rows]
+
+                def on_pick(bld, which):
+                    try:
+                        bld.dismiss()
+                    except Exception:
+                        pass
+                    label, key = rows[which]
+                    if key is None:
+                        self._pick_color()
+                        return
+                    cur = bool(self.get_setting(key, key == "relay_bots"))
+                    self.set_setting(key, not cur)
+                    self._opts_changed()
+                    self._open_settings(a)  # переоткрыть с новым состоянием
+
+                b = AlertDialogBuilder(a, AlertDialogBuilder.ALERT_TYPE_MESSAGE)
+                b.set_title("Настройки Deleted Saver")
+                b.set_items(labels, on_pick)
+                b.set_negative_button("Закрыть", lambda bl, w: bl.dismiss())
+                b.set_blurred_background(True)
+                b.create()
+                b.set_cancelable(True)
+                b.show()
+            except Exception:
+                _fail(traceback.format_exc())
+                self._toast("Не удалось открыть настройки", error=True)
+        try:
+            run_on_ui_thread(_do)
+        except Exception:
+            self._toast("Не удалось открыть настройки", error=True)
 
     def _pick_color(self, key="trash_color", default="#B4B4B4", title="Цвет мусорки"):
         def _do():
