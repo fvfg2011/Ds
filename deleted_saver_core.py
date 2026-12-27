@@ -17,6 +17,7 @@ Deleted Saver — плагин для exteraGram.
   .ds purge <чат> — стереть чат целиком (кэш, правки, воркер)
   .ds purge <чат> <с> <по> — то же за промежуток времени (дата ДД.ММ необязательна)
   .ds clear-edits [чат] — скрыть историю правок до сейчас (всю или по чату)
+  .ds test-dialog — показать диалог перезапуска сразу, не дожидаясь обновления (для проверки вида)
   .ds devices  — где сейчас запущены плагин и юзербот (последний «пульс»)
   .ds clear    — очистить кэш сообщений
   .ds help     — полный список команд
@@ -51,7 +52,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.16.0"
+__version__ = "1.16.1"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -1489,6 +1490,12 @@ class DeletedSaverPlugin(BasePlugin):
             except Exception:
                 _fail(traceback.format_exc())
                 self._toast(".ds clear-edits [id чата] — скрыть историю правок до текущего момента: всю или для одного чата", error=True)
+        elif cmd == "test-dialog":
+            # .ds test-dialog — показать диалог подтверждения перезапуска прямо сейчас, не дожидаясь
+            # реального обновления, чтобы быстро проверить, как он выглядит (жмёшь «Отмена», если не
+            # хочешь реально перезапускать Telegram).
+            from client_utils import get_last_fragment
+            self._confirm_restart(get_last_fragment(), ver=self._update_pending or __version__)
         elif cmd == "settings":
             # .ds (без слов) или .ds settings — окно с настройками вместо похода в Настройки → Плагины →
             # Deleted Saver. Нажатие на пункт сразу меняет значение и переоткрывает то же окно с новым
@@ -2156,7 +2163,6 @@ class DeletedSaverPlugin(BasePlugin):
                 b.set_title("Настройки Deleted Saver")
                 b.set_items(labels, on_pick)
                 b.set_negative_button("Закрыть", lambda bl, w: bl.dismiss())
-                b.set_blurred_background(True)
                 b.create()
                 b.set_cancelable(True)
                 b.show()
@@ -2698,46 +2704,55 @@ class DeletedSaverPlugin(BasePlugin):
         except Exception:
             _fail(traceback.format_exc())
 
-    def _confirm_restart(self, frag):
+    def _confirm_restart(self, frag, ver=None):
         """Клик по плашке: предупреждаем, что сейчас будет перезапуск, и по подтверждению — жёстко рестартуем Telegram.
-        frag — это DialogsActivity (фрагмент), а не Activity; настоящий Activity для диалога берём через getParentActivity().
-        Диалог — через родной ui.alert.AlertDialogBuilder (тема/цвета/блюр как у самого Telegram), а не голый
-        android.app.AlertDialog — раньше окно выглядело чужеродным системным попапом."""
-        try:
-            act = None
+        frag — любой текущий фрагмент (BaseFragment), не обязательно DialogsActivity: настоящий Activity
+        для диалога берём через getParentActivity(). Диалог — через родной ui.alert.AlertDialogBuilder
+        (тема/цвета как у самого Telegram), а не голый android.app.AlertDialog — раньше окно выглядело
+        чужеродным системным попапом. ver задаётся явно командой .ds test-dialog для проверки вида окна
+        без ожидания реального обновления; без неё берётся self._update_pending.
+        Клик по плашке и так идёт в UI-потоке, но .ds test-dialog зовёт эту функцию из обработчика
+        отправки сообщения (не гарантированно UI-поток) — поэтому всё здесь на run_on_ui_thread."""
+        def _do():
             try:
-                act = frag.getParentActivity() if frag is not None else None
+                act = None
+                try:
+                    act = frag.getParentActivity() if frag is not None else None
+                except Exception:
+                    _fail(traceback.format_exc())
+                if act is None or act.isFinishing():
+                    self._restart_app()
+                    return
+
+                from ui.alert import AlertDialogBuilder
+
+                def _on_restart(bld, which):
+                    try:
+                        bld.dismiss()
+                    except Exception:
+                        pass
+                    self._restart_app()
+
+                def _on_cancel(bld, which):
+                    try:
+                        bld.dismiss()
+                    except Exception:
+                        pass
+
+                v = ver if ver is not None else self._update_pending
+                b = AlertDialogBuilder(act, AlertDialogBuilder.ALERT_TYPE_MESSAGE)
+                b.set_title("Обновление Deleted Saver")
+                b.set_message("Доступна версия %s. Telegram сейчас закроется и перезапустится, чтобы применить обновление." % v)
+                b.set_positive_button("Перезапустить", _on_restart)
+                b.set_negative_button("Отмена", _on_cancel)
+                b.create()
+                b.set_cancelable(True)
+                b.show()
             except Exception:
                 _fail(traceback.format_exc())
-            if act is None or act.isFinishing():
-                self._restart_app()
-                return
-
-            from ui.alert import AlertDialogBuilder
-
-            def _on_restart(bld, which):
-                try:
-                    bld.dismiss()
-                except Exception:
-                    pass
-                self._restart_app()
-
-            def _on_cancel(bld, which):
-                try:
-                    bld.dismiss()
-                except Exception:
-                    pass
-
-            ver = self._update_pending
-            b = AlertDialogBuilder(act, AlertDialogBuilder.ALERT_TYPE_MESSAGE)
-            b.set_title("Обновление Deleted Saver")
-            b.set_message("Доступна версия %s. Telegram сейчас закроется и перезапустится, чтобы применить обновление." % ver)
-            b.set_positive_button("Перезапустить", _on_restart)
-            b.set_negative_button("Отмена", _on_cancel)
-            b.set_blurred_background(True)
-            b.create()
-            b.set_cancelable(True)
-            b.show()
+                self._toast("Не удалось открыть диалог подтверждения", error=True)
+        try:
+            run_on_ui_thread(_do)
         except Exception:
             _fail(traceback.format_exc())
             self._toast("Не удалось открыть диалог подтверждения", error=True)
