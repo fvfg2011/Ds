@@ -48,7 +48,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.15.8"
+__version__ = "1.15.9"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -2593,33 +2593,45 @@ class DeletedSaverPlugin(BasePlugin):
     def _on_dialogs_hint(self, param):
         if not getattr(self, "_update_pending", None):
             return
-        act = param.thisObject
-        cell = _get_field(act, "dialogsHintCell")
-        panel = _get_field(act, "topPanelLayout")
-        if cell is None or panel is None:
+        self._apply_hint(param.thisObject)
+
+    def _apply_hint(self, act):
+        """Рисует плашку «доступно обновление» в верхней панели конкретного экрана DialogsActivity.
+        Вызывается и из хука updateDialogsHint(), и проактивно из _refresh_hint(), когда Telegram
+        сам этот метод не вызвал (из-за этого плашка раньше появлялась не всегда)."""
+        if act is None or not getattr(self, "_update_pending", None):
             return
-        if _get_field(act, "folderId") or _get_field(act, "initialDialogsType"):
-            return  # только главный список чатов
-        WR = jclass("java.lang.ref.WeakReference")
-        acts = self._hint_acts
-        for r in list(acts):
-            k = r.get()
-            if k is None:
-                acts.remove(r)
-            elif k.equals(act):
-                break
-        else:
-            acts.append(WR(act))
-            del acts[:-4]
-        cell.clear()
-        cell.setText("Deleted Saver: версия %s" % self._update_pending,
-                     "Обновление скачано. Нажми, чтобы перезапустить Telegram")
-        cell.setOnClickListener(_HintClick(lambda a=act: self._confirm_restart(a)))
-        panel.setViewVisible(cell, True)
+        try:
+            cell = _get_field(act, "dialogsHintCell")
+            panel = _get_field(act, "topPanelLayout")
+            if cell is None or panel is None:
+                return
+            if _get_field(act, "folderId") or _get_field(act, "initialDialogsType"):
+                return  # только главный список чатов
+            WR = jclass("java.lang.ref.WeakReference")
+            acts = self._hint_acts
+            for r in list(acts):
+                k = r.get()
+                if k is None:
+                    acts.remove(r)
+                elif k.equals(act):
+                    break
+            else:
+                acts.append(WR(act))
+                del acts[:-4]
+            cell.clear()
+            cell.setText("Deleted Saver: версия %s" % self._update_pending,
+                         "Обновление скачано. Нажми, чтобы перезапустить Telegram")
+            cell.setOnClickListener(_HintClick(lambda a=act: self._confirm_restart(a)))
+            panel.setViewVisible(cell, True)
+        except Exception:
+            _fail(traceback.format_exc())
 
     def _confirm_restart(self, frag):
         """Клик по плашке: предупреждаем, что сейчас будет перезапуск, и по подтверждению — жёстко рестартуем Telegram.
-        frag — это DialogsActivity (фрагмент), а не Activity; настоящий Activity для AlertDialog берём через getParentActivity()."""
+        frag — это DialogsActivity (фрагмент), а не Activity; настоящий Activity для диалога берём через getParentActivity().
+        Диалог — через родной ui.alert.AlertDialogBuilder (тема/цвета/блюр как у самого Telegram), а не голый
+        android.app.AlertDialog — раньше окно выглядело чужеродным системным попапом."""
         try:
             act = None
             try:
@@ -2630,23 +2642,30 @@ class DeletedSaverPlugin(BasePlugin):
                 self._restart_app()
                 return
 
-            class _RestartClick(dynamic_proxy(jclass("android.content.DialogInterface$OnClickListener"))):
-                def __init__(self, fn):
-                    super().__init__()
-                    self.fn = fn
+            from ui.alert import AlertDialogBuilder
 
-                def onClick(self, d, w):
-                    try:
-                        self.fn()
-                    except Exception:
-                        _fail(traceback.format_exc())
+            def _on_restart(bld, which):
+                try:
+                    bld.dismiss()
+                except Exception:
+                    pass
+                self._restart_app()
+
+            def _on_cancel(bld, which):
+                try:
+                    bld.dismiss()
+                except Exception:
+                    pass
 
             ver = self._update_pending
-            b = jclass("android.app.AlertDialog$Builder")(act)
-            b.setTitle("Обновление Deleted Saver")
-            b.setMessage("Доступна версия %s. Telegram сейчас закроется и перезапустится, чтобы применить обновление." % ver)
-            b.setPositiveButton("Перезапустить", _RestartClick(self._restart_app))
-            b.setNegativeButton("Отмена", None)
+            b = AlertDialogBuilder(act, AlertDialogBuilder.ALERT_TYPE_MESSAGE)
+            b.set_title("Обновление Deleted Saver")
+            b.set_message("Доступна версия %s. Telegram сейчас закроется и перезапустится, чтобы применить обновление." % ver)
+            b.set_positive_button("Перезапустить", _on_restart)
+            b.set_negative_button("Отмена", _on_cancel)
+            b.set_blurred_background(True)
+            b.create()
+            b.set_cancelable(True)
             b.show()
         except Exception:
             _fail(traceback.format_exc())
@@ -2673,8 +2692,6 @@ class DeletedSaverPlugin(BasePlugin):
 
     def _refresh_hint(self):
         m = self._hint_method
-        if m is None:
-            return
 
         def _do():
             for r in list(self._hint_acts):
@@ -2682,10 +2699,27 @@ class DeletedSaverPlugin(BasePlugin):
                 if a is None or a.getFragmentView() is None:
                     self._hint_acts.remove(r)
                     continue
-                try:
-                    m.invoke(a)
-                except Exception:
-                    _fail(traceback.format_exc())
+                if m is not None:
+                    try:
+                        m.invoke(a)
+                        continue
+                    except Exception:
+                        _fail(traceback.format_exc())
+                self._apply_hint(a)
+            # Telegram вызывает updateDialogsHint() не всегда (только по своим внутренним поводам —
+            # смена статуса сети, прокси и т.п.), поэтому список выше может быть пуст даже когда
+            # список чатов открыт. Раньше из-за этого плашка появлялась не всегда. Подстраховка:
+            # находим текущий видимый экран напрямую и, если это главный список чатов, рисуем
+            # плашку на нём, не дожидаясь естественного вызова.
+            try:
+                from client_utils import get_last_fragment
+                cur = get_last_fragment()
+                if cur is not None and str(cur.getClass().getSimpleName()) == "DialogsActivity":
+                    known = any(r.get() is not None and r.get().equals(cur) for r in self._hint_acts)
+                    if not known:
+                        self._apply_hint(cur)
+            except Exception:
+                _fail(traceback.format_exc())
         try:
             run_on_ui_thread(_do)
         except Exception:
