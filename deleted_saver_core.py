@@ -52,7 +52,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.16.3"
+__version__ = "1.16.4"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -1341,7 +1341,14 @@ class DeletedSaverPlugin(BasePlugin):
                 self._toast("Автообновление недоступно (плагин запущен без загрузчика)", error=True)
             else:
                 self._toast("Проверяю обновление…")
-                threading.Thread(target=lambda: self._toast(fn() or "Готово"), daemon=True).start()
+
+                def _do_update():
+                    res = fn() or "Готово"
+                    self._toast(res)
+                    # fn() только скачивает файл в кэш; раньше плашка после .ds update не появлялась
+                    # сразу, а ждала следующего тика _relay_loop (до 5 минут) — досаждало при тестах
+                    self._check_update_pending()
+                threading.Thread(target=_do_update, daemon=True).start()
         elif cmd == "devices":
             def _dv():
                 try:
