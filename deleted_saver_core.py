@@ -52,7 +52,7 @@ __id__ = "deleted_saver"
 __name__ = "Deleted Saver"
 __description__ = "Сохраняет удалённые и изменённые сообщения в группу с темами (тема = чат, переименование синхронизируется)"
 __author__ = "Nick"
-__version__ = "1.16.4"
+__version__ = "1.17.0"
 __min_version__ = "11.9.0"
 
 CACHE_LIMIT = 50000
@@ -61,15 +61,9 @@ MAX_DELETE_BATCH = 30
 MEDIA_MAX_MB = 50            # больше не скачиваем (видео/файлы)
 MEDIA_WAIT = 120             # сколько ждать скачивания, сек
 MEDIA_TTL = 3 * 24 * 3600    # неудалённые копии живут не дольше 3 суток
-# ── БУФЕР: чаты, медиа из которых сразу пересылается в «тему без названия» (General) ──
-# Отключено (пусто) — пересылка из выбранных чатов больше не делается. Остальной код буфера
-# (_is_buf_chat/_buf_forward/_buf_move/...) остался в файле неактивным: пустой список — он
-# нигде не срабатывает. Понадобится снова — впиши сюда id чата (число) или часть названия/юзернейма.
-# Пример: BUFFER_CHATS = [123456789, "Колюня", "@username"]
-BUFFER_CHATS = []
-BUFFER_KINDS = ("photo", "voice", "round", "video")
+# Пересылка выбранных чатов в General (BUFFER_CHATS) убрана из кода целиком в 1.17.0 — была отключена
+# пустым списком с 1.16.0, весь _buf_*-механизм вместе с таблицей buf выпилен при зачистке.
 RELAY_MEDIA = True           # возвращать в чат фото/голосовые/кружки/видео из воркера (False — только подпись)
-BUFFER_TTL_H = 10            # копия в General, которую так и не пришлось переносить, стирается через столько часов
 MEDIA_CAP_MB = 1024           # общий лимит папки с копиями
 
 
@@ -733,12 +727,6 @@ class DeletedSaverPlugin(BasePlugin):
         self._banner_started = False
         self.q = queue.Queue()
         self.self_deleted = {}
-        self.buf_lock = threading.Lock()
-        self.buf_event = threading.Event()
-        self.buf_wait = None      # (acc, chan, mid, ts): ждём временную копию пересылки
-        self.buf_temp = {}        # временный id копии -> (acc, chan, mid)
-        self.buf_mo = {}          # (acc, chan, mid) -> MessageObject копии в General
-        self.buf_own = {}         # временный id моего сообщения -> dialog (ждём настоящий id)
         self._extra = {}          # (acc, mid) -> dialog для сохранённых, которых не было в кэше плагина
         self.lock = threading.Lock()
         self._warn_ts = 0
@@ -831,10 +819,6 @@ class DeletedSaverPlugin(BasePlugin):
         self.db.commit()
         self.kept = set((r["acc"], r["mid"]) for r in self.db.execute("SELECT acc, mid FROM kept").fetchall())
         self.kept_remote = set()   # (acc, dialog, mid) для групп и каналов, возвращённых с воркера
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS buf(acc INT, chan INT, mid INT, dialog INT, copy_id INT, ts INT, "
-            "PRIMARY KEY(acc, chan, mid))")
-        self.db.commit()
         # удалённые сообщения, которые записал юзербот на втором телефоне (воркер ds-relay)
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS remote(chat INT, mid INT, ts INT, del_ts INT, js TEXT, PRIMARY KEY(chat, mid))")
@@ -1460,12 +1444,6 @@ class DeletedSaverPlugin(BasePlugin):
                 self._toast("Стёрто локально: %d, %s. Переоткрой чат" % (n, w))
             except Exception:
                 self._toast(".ds purge <id чата> — стереть чат целиком; .ds purge <id чата> [ДД.ММ ]ЧЧ:ММ[:СС] [ДД.ММ ]ЧЧ:ММ[:СС] — за промежуток", error=True)
-        elif cmd == "sweep":
-            try:
-                hrs = float(parts[2]) if len(parts) > 2 else None
-            except Exception:
-                hrs = None
-            threading.Thread(target=lambda: self._toast(self._buf_sweep_report(hrs)), daemon=True).start()
         elif cmd == "clear-edits":
             # .ds clear-edits [id чата] — скрыть историю правок («История» по долгому нажатию) до текущего
             # момента: всю, либо только для одного чата. Чистит локальную таблицу edits И ставит порог
@@ -1509,7 +1487,7 @@ class DeletedSaverPlugin(BasePlugin):
             # состоянием (кроме цвета — там открывается отдельный пикер).
             self._open_settings()
         else:
-            self._toast(".ds (без слов) — окно настроек | help | set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay | devices | purge | sweep | clear-edits")
+            self._toast(".ds (без слов) — окно настроек | help | set | status | log | test | dump | full | classes | ignore | ignored | sync | clear | update | relay | devices | purge | clear-edits")
 
     # ----- notification hook (UI thread; быстро!) -----
     def _on_notification(self, param):
@@ -1543,18 +1521,9 @@ class DeletedSaverPlugin(BasePlugin):
                         continue
                 except Exception:
                     pass
-                self._buf_seen_copy(acc, mo, tgt)
                 rec = self._extract(acc, mo, True)
                 if rec and rec["dialog"] != tgt:  # свои пересылки в группе назначения не кэшируем
                     self.q.put(("new", rec))
-                    if rec["kind"] in BUFFER_KINDS and self._is_buf_chat(acc, rec["dialog"]):
-                        if rec["out"] and int(rec["mid"]) < 0:
-                            # моё сообщение ещё не отправлено (временный id): пересылаем после messageReceivedByServer
-                            self.buf_own[int(rec["mid"])] = int(rec["dialog"])
-                            self._mlog("буфер: жду отправки моего %s (врем. #%s)" % (rec["kind"], rec["mid"]))
-                        else:
-                            self._mlog("буфер: %s #%s сразу" % (rec["kind"], rec["mid"]))
-                            threading.Thread(target=self._buf_forward, args=(acc, rec, mo), daemon=True).start()
         elif nid == self.ID_LOAD and n >= 3 and arr[2] is not None and hasattr(arr[2], "size"):
             for mo in _jlist(arr[2]):
                 rec = self._extract(acc, mo)
@@ -1581,10 +1550,6 @@ class DeletedSaverPlugin(BasePlugin):
             except Exception:
                 pass
             self.q.put(("rekey", acc, chan, int(arr[0]), int(arr[1])))
-            if int(arr[0]) in self.buf_temp:
-                self.q.put(("bufrecv", acc, int(arr[0]), int(arr[1]), arr[2]))
-            if int(arr[0]) in self.buf_own:
-                self.q.put(("bufown", acc, self.buf_own.pop(int(arr[0])), arr[2], int(arr[1])))
         elif nid == self.ID_IFACE and n >= 1:
             try:
                 if int(arr[0]) & self.NAME_MASK:
@@ -1730,164 +1695,6 @@ class DeletedSaverPlugin(BasePlugin):
             return "📊 Опрос"
         return "📎 Вложение"
 
-    # ───────────── БУФЕР: пересылка в General сразу, перенос в тему при удалении ─────────────
-    def _is_buf_chat(self, acc, dialog):
-        if not BUFFER_CHATS:
-            return False
-        title = None
-        for x in BUFFER_CHATS:
-            if isinstance(x, int):
-                if int(dialog) == x:
-                    return True
-            else:
-                if title is None:
-                    title = str(self._title(acc, dialog)).lower()
-                if str(x).lower().lstrip("@") in title:
-                    return True
-        return False
-
-    def _buf_seen_copy(self, acc, mo, tgt):
-        """Ловим временную копию собственной пересылки в группе назначения."""
-        try:
-            w = self.buf_wait
-            if not w or not tgt or time.time() - w[3] > 12:
-                return
-            if int(mo.getDialogId()) != int(tgt) or not mo.messageOwner.out:
-                return
-            if mo.messageOwner.fwd_from is None:
-                self._mlog("буфер: в General пришло моё сообщение без fwd_from (#%s) — считаю копией" % mo.getId())
-            self.buf_temp[int(mo.getId())] = (w[0], w[1], w[2])
-            self.buf_wait = None
-            self.buf_event.set()
-        except Exception:
-            _fail(traceback.format_exc())
-
-    def _buf_forward(self, acc, rec, mo):
-        tgt = self._target()
-        if not tgt or not self.get_setting("enabled", True) or rec["dialog"] == tgt:
-            return
-        if not _relay_claim("b:%d:%d" % (rec["chan"], rec["mid"])):
-            self._mlog("буфер: копию #%s уже делает другое устройство" % rec["mid"])
-            return
-        with self.buf_lock:
-            try:
-                self._ensure_chat(acc, tgt)
-                lst = jclass("java.util.ArrayList")()
-                lst.add(mo)
-                self.buf_event.clear()
-                self.buf_wait = (acc, rec["chan"], rec["mid"], time.time())
-                SMH = jclass("org.telegram.messenger.SendMessagesHelper").getInstance(acc)
-                SMH.sendMessage(lst, int(tgt), False, False, True, 0, None, -1, 0)
-                if not self.buf_event.wait(10):
-                    self.buf_wait = None
-                    self._mlog("буфер: копия не появилась (%s #%s) — пересылка запрещена?" % (rec["kind"], rec["mid"]))
-                else:
-                    self._mlog("буфер: %s #%s ушло в General" % (rec["kind"], rec["mid"]))
-            except Exception:
-                self.buf_wait = None
-                _fail(traceback.format_exc())
-
-    def _buf_recv(self, acc, old, new, msg):
-        key = self.buf_temp.pop(old, None)
-        if key is None:
-            return
-        _acc, chan, mid = key
-        try:
-            copy = jclass("org.telegram.messenger.MessageObject")(int(acc), msg, False, False)
-            self.buf_mo[(acc, chan, mid)] = copy
-        except Exception:
-            _fail(traceback.format_exc())
-        with self.lock:
-            row = self.db.execute("SELECT dialog FROM msgs WHERE acc=? AND chan=? AND mid=?", (acc, chan, mid)).fetchone()
-            self.db.execute(
-                "INSERT OR REPLACE INTO buf(acc, chan, mid, dialog, copy_id, ts) VALUES(?,?,?,?,?,?)",
-                (acc, chan, mid, int(row["dialog"]) if row else 0, int(new), int(time.time())))
-            self.db.commit()
-        self._mlog("буфер: копия #%d сохранена для #%d" % (new, mid))
-
-    def _buf_own_sent(self, acc, dialog, msg, new_id=0):
-        try:
-            if msg is None:
-                self._mlog("буфер: messageReceivedByServer без сообщения")
-                return
-            try:
-                if new_id and int(msg.id) != int(new_id):
-                    self._mlog("буфер: id в сообщении %s, настоящий %s — исправляю" % (int(msg.id), int(new_id)))
-                    msg.id = int(new_id)
-            except Exception:
-                pass
-            try:
-                if not int(msg.dialog_id):
-                    msg.dialog_id = int(dialog)
-            except Exception:
-                pass
-            mo = jclass("org.telegram.messenger.MessageObject")(int(acc), msg, False, False)
-            rec = self._extract(acc, mo, True)
-            self._mlog("буфер: моё сообщение отправлено, пересылаю (%s #%s)" % (rec["kind"] if rec else "?", rec["mid"] if rec else "?"))
-            if rec and rec["kind"] in BUFFER_KINDS:
-                threading.Thread(target=self._buf_forward, args=(acc, rec, mo), daemon=True).start()
-        except Exception:
-            _fail(traceback.format_exc())
-
-    def _buf_has(self, acc, chan, mid):
-        with self.lock:
-            return self.db.execute("SELECT 1 FROM buf WHERE acc=? AND chan=? AND mid=?", (acc, chan, mid)).fetchone() is not None
-
-    def _buf_pop(self, acc, chan, mid):
-        with self.lock:
-            r = self.db.execute("SELECT * FROM buf WHERE acc=? AND chan=? AND mid=?", (acc, chan, mid)).fetchone()
-            if r is not None:
-                self.db.execute("DELETE FROM buf WHERE acc=? AND chan=? AND mid=?", (acc, chan, mid))
-                self.db.commit()
-        return r
-
-    def _buf_delete_copy(self, acc, copy_id):
-        tgt = self._target()
-        if not tgt or not copy_id:
-            return
-        try:
-            ids = jclass("java.util.ArrayList")()
-            ids.add(jint(int(copy_id)))
-            mc = jclass("org.telegram.messenger.MessagesController").getInstance(acc)
-            mc.deleteMessages(ids, None, None, int(tgt), 0, True, 0)
-        except Exception:
-            _fail(traceback.format_exc())
-
-    def _buf_move(self, acc, row, buf, block):
-        """Пересылает копию из General в тему чата (с подписью-заголовком) и стирает её из General."""
-        tgt = self._target()
-        try:
-            copy = self.buf_mo.pop((acc, row["chan"], row["mid"]), None)
-            if copy is None:
-                self._mlog("буфер: копии нет в памяти (перезапуск?) — иду обычным путём")
-                self._buf_delete_copy(acc, buf["copy_id"])
-                return False
-            self._ensure_chat(acc, tgt)
-            topic = self._ensure_topic(acc, row["dialog"], tgt)
-            if not topic:
-                return False
-            if not self._topic_alive(acc, tgt, topic):
-                self._forget_topic(acc, row["dialog"], tgt)
-                topic = self._ensure_topic(acc, row["dialog"], tgt)
-                if not topic:
-                    return False
-            for chunk in _chunks(block):
-                if self._send(acc, tgt, topic, chunk):
-                    break
-            lst = jclass("java.util.ArrayList")()
-            lst.add(copy)
-            root = self._topic_root(acc, tgt, topic)
-            jclass("org.telegram.messenger.SendMessagesHelper").getInstance(acc).sendMessage(
-                lst, int(tgt), False, False, True, 0, root, -1, 0)
-            STATE["media_sent"] += 1
-            self._mlog("буфер: #%s перенесено в тему %s" % (row["mid"], topic))
-            time.sleep(2)  # даём пересылке уйти, потом чистим General
-            self._buf_delete_copy(acc, buf["copy_id"])
-            return True
-        except Exception:
-            _fail(traceback.format_exc())
-            return False
-
     def _purge_chat(self, chat):
         """Стирает чат целиком: кэш сообщений, правки, «сохранённые» пометки, буфер, записи воркера (локально и на воркере).
         Темы в «Удалёнках» остаются: это только привязка чат -> тема."""
@@ -1899,7 +1706,6 @@ class DeletedSaverPlugin(BasePlugin):
                     n_m = c.execute("DELETE FROM msgs WHERE dialog=?", (chat,)).rowcount
                     c.execute("DELETE FROM edits WHERE dialog=?", (chat,))
                     c.execute("DELETE FROM kept WHERE dialog=?", (chat,))
-                    c.execute("DELETE FROM buf WHERE dialog=?", (chat,))
                     c.commit()
                     self.kept = set((r["acc"], r["mid"]) for r in c.execute("SELECT acc, mid FROM kept").fetchall())
                     self.kept_remote = set(k for k in self.kept_remote if k[1] != chat)
@@ -1918,26 +1724,6 @@ class DeletedSaverPlugin(BasePlugin):
                 self._toast("purge: ошибка, см. .ds log", error=True)
         threading.Thread(target=_run, daemon=True).start()
 
-    def _buf_sweep_report(self, hours=None):
-        h = BUFFER_TTL_H if hours is None else hours
-        with self.lock:
-            total = self.db.execute("SELECT COUNT(*) c FROM buf").fetchone()["c"]
-        n = self._buf_sweep(h)
-        return "Буфер: в базе было %d, старше %s ч стёрто %d" % (total, h, n)
-
-    def _buf_sweep(self, hours=None):
-        cutoff = int(time.time()) - (BUFFER_TTL_H if hours is None else hours) * 3600
-        with self.lock:
-            old = self.db.execute("SELECT * FROM buf WHERE ts<?", (cutoff,)).fetchall()
-            self.db.execute("DELETE FROM buf WHERE ts<?", (cutoff,))
-            self.db.commit()
-        for r in old:
-            self.buf_mo.pop((r["acc"], r["chan"], r["mid"]), None)
-            self._buf_delete_copy(r["acc"], r["copy_id"])
-        if old:
-            self._mlog("буфер: стёрто копий старше %s ч: %d" % (BUFFER_TTL_H if hours is None else hours, len(old)))
-        return len(old)
-
     # ───────────── worker thread ─────────────
     def _worker(self):
         while True:
@@ -1948,10 +1734,6 @@ class DeletedSaverPlugin(BasePlugin):
                 k = job[0]
                 if k == "rekey":
                     self._rekey(job[1], job[2], job[3], job[4])
-                elif k == "bufrecv":
-                    self._buf_recv(job[1], job[2], job[3], job[4])
-                elif k == "bufown":
-                    self._buf_own_sent(job[1], job[2], job[3], job[4] if len(job) > 4 else 0)
                 elif k == "new":
                     self._store(job[1], True)
                     if job[1].get("mo") is not None:
@@ -2259,53 +2041,6 @@ class DeletedSaverPlugin(BasePlugin):
             except Exception:
                 _fail(traceback.format_exc())
                 self._toast("Не удалось открыть выбор цвета", error=True)
-        run_on_ui_thread(_do)
-
-    def _pick_pct(self):
-        def _do():
-            try:
-                from client_utils import get_last_fragment
-                act = get_last_fragment().getParentActivity()
-                dens = float(act.getResources().getDisplayMetrics().density)
-                box = jclass("android.widget.LinearLayout")(act)
-                box.setOrientation(1)
-                box.setPadding(int(22 * dens), int(14 * dens), int(22 * dens), int(4 * dens))
-                lab = jclass("android.widget.TextView")(act)
-                lab.setTextSize(16.0)
-                box.addView(lab)
-                sb = jclass("android.widget.SeekBar")(act)
-                sb.setMax(100)
-                sb.setProgress(int(self.get_setting("bubble_pct", 8)))
-                box.addView(sb)
-
-                def refresh():
-                    lab.setText("Непрозрачность фона: %d%%  (0 = полностью прозрачный)" % int(sb.getProgress()))
-                sb.setOnSeekBarChangeListener(_SeekListener(refresh))
-                refresh()
-
-                class _Click2(dynamic_proxy(jclass("android.content.DialogInterface$OnClickListener"))):
-                    def __init__(self, fn):
-                        super().__init__()
-                        self.fn = fn
-
-                    def onClick(self, d, w):
-                        try:
-                            self.fn()
-                        except Exception:
-                            _fail(traceback.format_exc())
-
-                def save():
-                    self.set_setting("bubble_pct", int(sb.getProgress()))
-                    self._toast("Сохранено. Перезайди в чат")
-                b = jclass("android.app.AlertDialog$Builder")(act)
-                b.setTitle("Прозрачность пузыря")
-                b.setView(box)
-                b.setPositiveButton("Сохранить", _Click2(save))
-                b.setNegativeButton("Отмена", None)
-                b.show()
-            except Exception:
-                _fail(traceback.format_exc())
-                self._toast("Не удалось открыть окно", error=True)
         run_on_ui_thread(_do)
 
     def _stroke_paint(self, dens):
@@ -3275,10 +3010,6 @@ class DeletedSaverPlugin(BasePlugin):
             self.db.commit()
         if self.get_setting("keep_forward", False):
             self.q.put(("del", acc, 0, sorted(mids)))
-        else:
-            bm = [m for m in mids if self._buf_has(acc, 0, m)]
-            if bm:
-                self.q.put(("del", acc, 0, sorted(bm)))
 
     def _get(self, acc, chan, mid):
         with self.lock:
@@ -3342,26 +3073,7 @@ class DeletedSaverPlugin(BasePlugin):
         self._forward(rec["acc"], rec["dialog"], block,
                       claim="e:%d:%d:%d" % (rec["dialog"], rec["mid"], int(rec["edit_date"] or 0)))
 
-    def _buf_copies_gone(self, acc, ids):
-        """Копию в General стёрли руками — забываем её, при удалении оригинала сработает обычный путь (из файла)."""
-        with self.lock:
-            rows = self.db.execute(
-                "SELECT chan, mid FROM buf WHERE acc=? AND copy_id IN (%s)" % ",".join("?" * len(ids)),
-                [acc] + list(ids)).fetchall()
-            if rows:
-                self.db.execute("DELETE FROM buf WHERE acc=? AND copy_id IN (%s)" % ",".join("?" * len(ids)),
-                                [acc] + list(ids))
-                self.db.commit()
-        for r in rows:
-            self.buf_mo.pop((acc, r["chan"], r["mid"]), None)
-        if rows:
-            self._mlog("буфер: копию в General стёрли (%d) — перенос будет из файла" % len(rows))
-
     def _on_delete(self, acc, chan, ids):
-        tgt = self._target()
-        if tgt and chan and int(chan) == -int(tgt):
-            self._buf_copies_gone(acc, ids)
-            return
         if not self.get_setting("save_deleted", True):
             return
         now = time.time()
@@ -3379,16 +3091,10 @@ class DeletedSaverPlugin(BasePlugin):
             except Exception:
                 pass
             self._drop(acc, chan, mid)
-            buf = self._buf_pop(acc, chan, mid)
             # то, что я сам удалил, пропускаем — кроме моих сообщений при включённом «Мои сообщения»
-            if ts is not None and now - ts < 120 and not (row["out"] and (buf or self.get_setting("save_own", False))):
-                if buf:
-                    self._buf_delete_copy(acc, buf["copy_id"])
+            if ts is not None and now - ts < 120 and not (row["out"] and self.get_setting("save_own", False)):
                 continue
-            if not (self._passes(acc, row["dialog"], row["out"])
-                    or (buf and self._passes(acc, row["dialog"], 0))):
-                if buf:
-                    self._buf_delete_copy(acc, buf["copy_id"])
+            if not self._passes(acc, row["dialog"], row["out"]):
                 continue
             if sent >= MAX_DELETE_BATCH:
                 extra += 1
@@ -3412,10 +3118,7 @@ class DeletedSaverPlugin(BasePlugin):
                         block = block[:3800] + "…"
             except Exception:
                 _fail(traceback.format_exc())
-            if buf and self._buf_move(acc, row, buf, block):
-                sent += 1
-                continue
-            self._forward(acc, row["dialog"], block, row, claim="d:%d:%d" % (row["dialog"], mid), claim_delay=0 if buf else 6)
+            self._forward(acc, row["dialog"], block, row, claim="d:%d:%d" % (row["dialog"], mid), claim_delay=6)
             sent += 1
         if extra:
             last = None
@@ -3911,10 +3614,6 @@ class DeletedSaverPlugin(BasePlugin):
         if now - self._sweep_ts < 600:
             return
         self._sweep_ts = now
-        try:
-            self._buf_sweep()
-        except Exception:
-            _fail(traceback.format_exc())
         files = []
         for n in os.listdir(self.media_dir):
             p = os.path.join(self.media_dir, n)
